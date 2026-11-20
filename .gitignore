@@ -1,0 +1,22 @@
+# knitted output and notebooks
+*.html
+*.nb.html
+*_files/
+# R / RStudio
+.Rproj.user/
+.Rhistory
+.RData
+.Rapp.history
+*.Rproj
+renv/library/
+# macOS
+.DS_Store
+# data and results are NOT distributed (patient-level data)
+data/
+out/
+results/
+figures/
+# backups
+*.bak
+*.bak.*
+reference/kwok_2023/

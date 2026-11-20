@@ -1,0 +1,1183 @@
+---
+title: "Mortality analysis"
+output: html_notebook
+---
+
+I analyze the host gene expression between case vs control, and between mortality vs survival sepsis patients
+
+# Load packages
+
+```{r}
+library(tidyverse)
+library(ggplot2)
+library(patchwork)
+
+library(limma)
+
+which_script <- "20250925_mortality_analysis.Rmd"
+main_path <- "/Users/pdeosthale-bapat/Library/CloudStorage/Box-Box/MY_BOX/PSFI_project/PSFI_mortality/for_github"
+source("cohort_setup.R")  # 325-BASED RUN: results_dir / figures_dir -> analysis_325_batch1/, defines cohort_subjects
+```
+
+Helper to export the data behind each figure panel (source data). Writes one CSV
+per panel to `results_check/source_data/`.
+
+```{r}
+save_source_data <- function(p, name, out_dir = NULL) {
+  if (is.null(out_dir)) {
+    out_dir <- file.path(results_dir, "source_data")  # 325-BASED RUN: inside analysis_325_batch1/results
+  }
+  dir.create(out_dir, recursive = TRUE, showWarnings = FALSE)
+  # patchwork: earlier panels are stored in p$patches$plots, the last one is p
+  panels <- c(p$patches$plots, list(p))
+  for (i in seq_along(panels)) {
+    pl <- panels[[i]]
+    # one csv per panel: the plot's own data; only if the plot has none, fall back to layer data
+    dfs <- list(pl$data)
+    if (!(is.data.frame(dfs[[1]]) && nrow(dfs[[1]]) > 0)) {
+      dfs <- lapply(pl$layers, function(l) l$data)
+    }
+    dfs <- dfs[vapply(dfs, function(d) is.data.frame(d) && nrow(d) > 0, logical(1))]
+    dfs <- dfs[!duplicated(dfs)]
+    for (k in seq_along(dfs)) {
+      d <- as.data.frame(dfs[[k]])
+      d[] <- lapply(d, function(x) {
+        if (is.list(x)) vapply(x, function(v) paste(v, collapse = " "), "") else x
+      })
+      if (is.character(attr(d, "row.names"))) d <- cbind(row_id = rownames(d), d)
+      fn <- sprintf("%s_panel%d%s.csv", name, i, if (k > 1) paste0("_", k) else "")
+      write.csv(d, file.path(out_dir, fn), row.names = FALSE)
+    }
+  }
+  invisible(NULL)
+}
+```
+
+Specify ggplot2 theme
+
+```{r}
+# General theme
+my_theme <- theme(
+  plot.title = element_text(hjust = 0.5, size=12, face="plain"),
+  axis.text = element_text(size=12, color="black"),
+  text = element_text(size=12, family="Arial"),
+  panel.grid.major = element_blank(),
+  panel.grid.minor = element_blank(),
+  plot.margin = unit(c(0.3,1,0.7,0), "cm")
+)
+```
+
+Software information
+
+```{r}
+sessionInfo()
+```
+
+# Import data
+
+## Metadata
+
+Case and control
+
+```{r}
+metadata <- read.csv(
+  file.path(
+    main_path, "out", "20250924_processed_metadata_batch1.csv"
+  )
+)
+
+metadata <- metadata %>%
+  mutate(across(c(record_id, subject_id, case_control, steroids, death), as.character))
+
+# 325-BASED RUN: keep only the 325 batch 1 RNA cases among sepsis cases (controls and water controls are kept)
+metadata <- metadata %>%
+  filter(is.na(case_control) | case_control != "1" | subject_id %in% cohort_subjects)
+```
+
+Case only
+
+```{r}
+metadata_case <- metadata %>%
+  filter(case_control=="1")
+```
+
+Count number of case and control, and number of mortality in case
+
+```{r}
+print(table(metadata$case_control))
+print(table(metadata_case$death))
+```
+
+## Gene count data
+
+```{r}
+counts <- read.csv(
+  file.path(
+    main_path, "out", "20250924_processed_counts_batch1.csv"
+  ),
+  row.names=1,
+  check.names=FALSE
+)
+# Drop the gene symbol column (row names are Ensembl IDs)
+counts <- counts %>% dplyr::select(-any_of("gene_name"))
+
+# The counts file contains extra samples that are not in the metadata
+# (e.g. patients without plasma / not sequenced). Keep only the matching
+# samples, in metadata order.
+stopifnot(all(metadata$subject_id %in% colnames(counts)))
+counts <- counts[, metadata$subject_id]
+stopifnot(all(colnames(counts) == metadata$subject_id))
+```
+
+Verify that all samples have more than 1e6 total counts
+
+```{r}
+stopifnot(all(colSums(counts) >= 1e6))
+```
+
+## Reactome pathways
+
+```{r message=FALSE, warning=FALSE}
+reactome <- msigdbr::msigdbr(
+  species = "Homo sapiens",
+  collection = "C2",
+  subcollection = "CP:REACTOME"
+)
+reactome_list <- split(x = reactome$ensembl_gene, f = reactome$gs_name)
+```
+
+# Case vs control
+
+## DE
+
+Adjust for age, sex and malnutrition
+
+```{r}
+print(table(metadata$case_control, metadata$malnut_mod_sev))
+```
+
+```{r}
+keep <- rowSums(edgeR::cpm(counts, log=FALSE)>=2) >= (0.2*ncol(counts))
+
+stopifnot(all(colnames(counts) == metadata$subject_id))
+
+design <- model.matrix(
+  ~ case_control + age + sex + malnut_mod_sev,
+  data=metadata
+)
+print(colnames(design))
+colnames(design)[2] <- "sepsis"
+
+vwts <- voom(
+  counts[keep,], 
+  design=design,
+  normalize="quantile",
+  plot=TRUE
+)
+vfit <- lmFit(vwts)
+vfit <- eBayes(vfit)
+de_res_sepsis <- topTable(
+  vfit,
+  coef = "sepsis",
+  sort.by = "none", 
+  number = Inf
+)
+```
+
+Count the number of significant genes
+
+```{r}
+print(sum(de_res_sepsis$adj.P.Val<0.05))
+```
+
+## GSEA
+
+```{r}
+# Gene rank
+gene_ranks <- de_res_sepsis$t
+names(gene_ranks) <- rownames(de_res_sepsis)
+gene_ranks <- sort(gene_ranks, decreasing=TRUE)
+  
+set.seed(0)
+gsea_res_sepsis <- fgsea::fgseaMultilevel(
+  pathways = reactome_list,
+  stats = gene_ranks,
+  minSize = 15,
+  maxSize = 500,
+  nproc = 1
+)
+```
+
+## Export results
+
+```{r}
+write.csv(
+  de_res_sepsis,
+  file.path(
+    results_dir,
+    "20250925_DE_case-control.csv"
+  ),
+  row.names=TRUE
+)
+```
+
+```{r}
+data.table::fwrite(
+  gsea_res_sepsis,
+  file=file.path(
+    results_dir,
+    "20250925_GSEA_case-control.csv"
+  ),
+  sep=",",
+  sep2=c("", " ", "")
+)
+```
+
+## Plot
+
+```{r}
+p1 <- ggplot(data=de_res_sepsis, aes(x=logFC, y=-log10(adj.P.Val))) +
+  geom_point(aes(color=(adj.P.Val<0.05)), size=0.2) +
+  scale_color_manual(
+    values=c("TRUE"="black", "FALSE"="grey")
+  ) +
+  scale_x_continuous(
+    limits=c(-8.6,8.6), expand=c(0,0),
+    breaks = c(-8, -4, 0, 4, 8)) +
+  scale_y_continuous(
+    limits=c(-0.4,16.5), expand=c(0,0)) +
+  theme_classic() + my_theme
+ggsave(
+  file.path(figures_dir, "volcano_plot_case-control.png"),
+  plot=p1,
+  dpi=600,
+  width=unit(4.5, "in"),
+  height=unit(3, "in")
+)
+save_source_data(p1, "volcano_plot_case-control")
+print(p1)
+```
+
+Mark genes to highlight
+
+```{r}
+chosen_genes <- c("ENSG00000091181","ENSG00000183625","ENSG00000118113","ENSG00000204936","ENSG00000173369")
+p1b <- ggplot(data=de_res_sepsis, aes(x=logFC, y=-log10(adj.P.Val))) +
+  geom_point(aes(color=(adj.P.Val<0.05)), size=0.2) +
+  geom_point(
+    data=de_res_sepsis[chosen_genes,],
+    color="red"
+  ) +
+  scale_color_manual(
+    values=c("TRUE"="black", "FALSE"="grey")
+  ) +
+  scale_x_continuous(
+    limits=c(-8.6,8.6), expand=c(0,0),
+    breaks = c(-8, -4, 0, 4, 8)) +
+  scale_y_continuous(
+    limits=c(-0.4,16.5), expand=c(0,0)) +
+  theme_classic() + my_theme
+print(p1b)
+```
+
+Plot select GSEA pathways.
+
+```{r}
+df_to_plot <- gsea_res_sepsis %>%
+  filter(
+    pathway %in%
+      c("REACTOME_INTERFERON_ALPHA_BETA_SIGNALING","REACTOME_INTERLEUKIN_4_AND_INTERLEUKIN_13_SIGNALING",
+        "REACTOME_NEUTROPHIL_DEGRANULATION","REACTOME_TOLL_LIKE_RECEPTOR_TLR1_TLR2_CASCADE",
+        "REACTOME_COMPLEMENT_CASCADE", "REACTOME_INTERFERON_GAMMA_SIGNALING",
+        "REACTOME_TCR_SIGNALING","REACTOME_SIGNALING_BY_THE_B_CELL_RECEPTOR_BCR",
+        "REACTOME_CLASS_I_MHC_MEDIATED_ANTIGEN_PROCESSING_PRESENTATION")
+  )
+
+p2 <- ggplot(data=df_to_plot, aes(x=NES, y=reorder(pathway, NES))) +
+  geom_col(aes(fill=padj<0.05), color="black", linewidth=0.4, width=0.7) +
+  geom_vline(xintercept=0) +
+  scale_x_continuous(
+    limits=c(-3,3), expand=c(0,0)
+  ) +
+  scale_fill_manual(
+    values=c("TRUE"="black", "FALSE"="white")
+  ) +
+  labs(x="GSEA normalized\nenrichment score", y="") +
+  theme_bw() + my_theme +
+  theme(
+    panel.border = element_rect(linewidth=1, fill=NA, colour="black")
+  )
+ggsave(
+  file.path(figures_dir, "gsea_plot_case-control.svg"),
+  plot=p2,
+  width=unit(10, "in"),
+  height=unit(3.2, "in")
+)
+save_source_data(p2, "gsea_plot_case-control")
+print(p2)
+```
+
+# Mortality
+
+## DE
+
+Adjust for age, sex and malnutrition
+
+```{r}
+print(table(metadata_case$case_control))
+print(table(metadata_case$death, metadata_case$malnut_mod_sev))
+```
+
+```{r}
+counts_case <- counts[,metadata_case$subject_id]
+```
+
+```{r}
+keep <- rowSums(edgeR::cpm(counts_case, log=FALSE)>=2) >= (0.2*ncol(counts_case))
+
+stopifnot(all(colnames(counts_case) == metadata_case$subject_id))
+
+design <- model.matrix(
+  ~ death + age + sex + malnut_mod_sev,
+  data=metadata_case
+)
+print(colnames(design))
+colnames(design)[2] <- "death"
+
+vwts <- voom(
+  counts_case[keep,], 
+  design=design,
+  normalize="quantile",
+  plot=TRUE
+)
+vfit <- lmFit(vwts)
+vfit <- eBayes(vfit)
+de_res_death <- topTable(
+  vfit,
+  coef = "death",
+  sort.by = "none", 
+  number = Inf
+)
+```
+
+Count the number of significant genes
+
+```{r}
+print(sum(de_res_death$adj.P.Val<0.05))
+```
+
+## GSEA
+
+```{r}
+# Gene rank
+gene_ranks <- de_res_death$t
+names(gene_ranks) <- rownames(de_res_death)
+gene_ranks <- sort(gene_ranks, decreasing=TRUE)
+  
+set.seed(0)
+gsea_res_death <- fgsea::fgseaMultilevel(
+  pathways = reactome_list,
+  stats = gene_ranks,
+  minSize = 15,
+  maxSize = 500,
+  nproc = 1
+)
+```
+
+## Export results
+
+```{r}
+write.csv(
+  de_res_death,
+  file.path(
+    results_dir,
+    "20250925_DE_mortality.csv"
+  ),
+  row.names=TRUE
+)
+```
+
+```{r}
+data.table::fwrite(
+  gsea_res_death,
+  file=file.path(
+    results_dir,
+    "20250925_GSEA_mortality.csv"
+  ),
+  sep=",",
+  sep2=c("", " ", "")
+)
+```
+
+## Plot
+
+```{r}
+# Fig 1A volcano: legend on the right, top two genes (OLAH, IL1R2) labelled
+library(ggrepel)
+col_up   <- "orangered"   # upregulated with mortality (same as original code)
+col_down <- "royalblue"   # upregulated with survival
+col_ns   <- "grey"
+
+top2 <- de_res_death %>%
+  tibble::rownames_to_column("ensembl") %>%
+  arrange(adj.P.Val) %>%
+  dplyr::slice(1:2) %>%
+  mutate(
+    label   = c("ENSG00000152463" = "OLAH", "ENSG00000115590" = "IL1R2")[ensembl],
+    y       = -log10(adj.P.Val),
+    label_x = logFC - 1.1,      # label sits to the LEFT of its own point
+    label_y = y + 0.3)
+stopifnot(!anyNA(top2$label))   # top 2 must be OLAH and IL1R2
+
+p1 <- ggplot(data=de_res_death, aes(x=logFC, y=-log10(adj.P.Val))) +
+  geom_point(
+    data=. %>% filter(adj.P.Val>=0.05),
+    aes(color="Not significant"), size=0.2) +
+  geom_point(
+    data=. %>% filter(adj.P.Val<0.05, logFC<0),
+    aes(color="Upregulated with survival"), size=0.2) +
+  geom_point(
+    data=. %>% filter(adj.P.Val<0.05, logFC>0),
+    aes(color="Upregulated with mortality"), size=0.2) +
+  geom_segment(
+    data=top2, aes(x=label_x+0.62, y=label_y, xend=logFC-0.07, yend=y),
+    inherit.aes=FALSE, linewidth=0.3, color="black") +
+  geom_text(
+    data=top2, aes(x=label_x, y=label_y, label=label),
+    inherit.aes=FALSE, fontface="italic", size=3.5, color="black") +
+  scale_color_manual(
+    name = NULL,
+    values = c("Upregulated with mortality"=col_up,
+               "Upregulated with survival"=col_down,
+               "Not significant"=col_ns),
+    breaks = c("Upregulated with mortality","Upregulated with survival","Not significant"),
+    labels = c("Upregulated\nwith mortality","Upregulated\nwith survival","Not significant"),
+    guide = guide_legend(override.aes=list(size=2))) +
+  scale_x_continuous(
+    limits=c(-5,5), expand=c(0,0),
+    breaks = c(-5, -2, 0, 2, 5)) +
+  scale_y_continuous(
+    limits=c(-0.5,20), expand=c(0,0)) +
+  labs(
+    x = expression(log[2]("fold change")),
+    y = expression(-log[10](P[adj]))) +
+  theme_classic() + my_theme +
+  theme(
+    legend.position = "right",
+    legend.key = element_blank(),
+    legend.text = element_text(size=11),
+    legend.key.height = unit(0.8, "lines"),
+    legend.key.width = unit(0.6, "lines"))
+ggsave(
+  file.path(figures_dir, "volcano_plot_mortality.svg"),
+  plot=p1, width=5.5, height=3.5, units="in"
+)
+ggsave(
+  file.path(figures_dir, "volcano_plot_mortality.png"),
+  plot=p1,
+  dpi=600,
+  width=unit(5.5, "in"),
+  height=unit(3.5, "in")
+)
+save_source_data(p1, "volcano_plot_mortality")
+print(p1)
+```
+
+Plot select GSEA pathways.
+
+```{r}
+df_to_plot <- gsea_res_death %>%
+  filter(
+    pathway %in%
+      c("REACTOME_INTERFERON_ALPHA_BETA_SIGNALING","REACTOME_INTERLEUKIN_4_AND_INTERLEUKIN_13_SIGNALING",
+        "REACTOME_NEUTROPHIL_DEGRANULATION","REACTOME_TOLL_LIKE_RECEPTOR_TLR1_TLR2_CASCADE",
+        "REACTOME_COMPLEMENT_CASCADE", "REACTOME_INTERFERON_GAMMA_SIGNALING",
+        "REACTOME_TCR_SIGNALING","REACTOME_SIGNALING_BY_THE_B_CELL_RECEPTOR_BCR",
+        "REACTOME_CLASS_I_MHC_MEDIATED_ANTIGEN_PROCESSING_PRESENTATION")
+  )
+
+p2 <- ggplot(data=df_to_plot, aes(x=NES, y=reorder(pathway, NES))) +
+  geom_col(aes(color=NES>0, fill=NES>0, alpha=padj<0.05), linewidth=0.4, width=0.7) +
+  geom_vline(xintercept=0) +
+  scale_x_continuous(
+    limits=c(-3,3), expand=c(0,0)
+  ) +
+  scale_color_manual(
+    values=c("TRUE"="orangered", "FALSE"="royalblue")
+  ) +
+  scale_fill_manual(
+    values=c("TRUE"="orangered", "FALSE"="royalblue")
+  ) +
+  scale_alpha_manual(
+    values=c("TRUE"=1, "FALSE"=0)
+  ) +
+  labs(x="GSEA normalized\nenrichment score", y="") +
+  theme_bw() + my_theme +
+  theme(
+    panel.border = element_rect(linewidth=1, fill=NA, colour="black")
+  )
+ggsave(
+  file.path(figures_dir, "gsea_plot_mortality.svg"),
+  plot=p2,
+  width=unit(10, "in"),
+  height=unit(3.2, "in")
+)
+save_source_data(p2, "gsea_plot_mortality")
+print(p2)
+```
+
+
+# Batch 2
+
+The same analysis for the batch 2 cohort (validation). Batch 2 keeps its own plot
+styling. The DE and GSEA tables are written to `results_check/` with a `_batch2` suffix and
+the plots with a `batch2_` prefix.
+
+```{r}
+library(ggrepel)
+library(cowplot)
+results_path <- results_dir
+```
+
+# Import data (batch 2)
+
+## Metadata
+
+Case and control
+
+```{r}
+metadata <- read.csv(
+  file.path(
+    main_path, "out", "20250924_processed_metadata_batch2.csv"
+  )
+)
+
+metadata <- metadata %>%
+  mutate(across(c(record_id, subject_id, case_control, steroids, death), as.character))
+```
+
+Case only
+
+```{r}
+metadata_case <- metadata %>%
+  filter(case_control=="1")
+```
+
+Count number of case and control, and number of mortality in case
+
+```{r}
+print(table(metadata$case_control))
+print(table(metadata_case$death))
+```
+
+## Gene count data
+
+```{r}
+counts <- read.csv(
+  file.path(
+    main_path, "out", "20250924_processed_counts_batch2.csv"
+  ),
+  row.names=1,
+  check.names=FALSE
+)
+stopifnot("gene_name" %in% colnames(counts))
+counts <- counts %>% dplyr::select(-gene_name)
+
+stopifnot(all(colnames(counts) == metadata$subject_id))
+```
+
+Verify that all samples have more than 1e6 total counts
+
+```{r}
+stopifnot(all(colSums(counts) >= 1e6))
+```
+
+## Reactome pathways
+
+```{r message=FALSE, warning=FALSE}
+reactome <- msigdbr::msigdbr(
+  species = "Homo sapiens",
+  collection = "C2",
+  subcollection = "CP:REACTOME"
+)
+reactome_list <- split(x = reactome$ensembl_gene, f = reactome$gs_name)
+```
+
+# Case vs control
+
+## DE
+
+Adjust for age, sex and malnutrition
+
+```{r}
+print(table(metadata$case_control, metadata$malnut_mod_sev))
+```
+
+```{r}
+keep <- rowSums(edgeR::cpm(counts, log=FALSE)>=2) >= (0.2*ncol(counts))
+
+stopifnot(all(colnames(counts) == metadata$subject_id))
+
+design <- model.matrix(
+  ~ case_control + age + sex + malnut_mod_sev,
+  data=metadata
+)
+print(colnames(design))
+colnames(design)[2] <- "sepsis"
+
+vwts <- voom(
+  counts[keep,], 
+  design=design,
+  normalize="quantile",
+  plot=TRUE
+)
+vfit <- lmFit(vwts)
+vfit <- eBayes(vfit)
+de_res_sepsis <- topTable(
+  vfit,
+  coef = "sepsis",
+  sort.by = "none", 
+  number = Inf
+)
+```
+
+Count the number of significant genes
+
+```{r}
+print(sum(de_res_sepsis$adj.P.Val<0.05))
+```
+
+## GSEA
+
+```{r}
+# Gene rank
+gene_ranks <- de_res_sepsis$t
+names(gene_ranks) <- rownames(de_res_sepsis)
+gene_ranks <- sort(gene_ranks, decreasing=TRUE)
+  
+set.seed(0)
+gsea_res_sepsis <- fgsea::fgseaMultilevel(
+  pathways = reactome_list,
+  stats = gene_ranks,
+  minSize = 15,
+  maxSize = 500,
+  nproc = 1
+)
+```
+
+## Export results
+
+```{r}
+write.csv(
+  de_res_sepsis,
+  file.path(
+    results_path,
+    "20250925_DE_case-control_batch2.csv"
+  ),
+  row.names=TRUE
+)
+```
+
+```{r}
+data.table::fwrite(
+  gsea_res_sepsis,
+  file=file.path(
+    results_path,
+    "20250925_GSEA_case-control_batch2.csv"
+  ),
+  sep=",",
+  sep2=c("", " ", "")
+)
+```
+
+## Plot
+
+```{r}
+p1 <- ggplot(data=de_res_sepsis, aes(x=logFC, y=-log10(adj.P.Val))) +
+  geom_point(aes(color=(adj.P.Val<0.05)), size=0.2) +
+  scale_color_manual(
+    values=c("TRUE"="black", "FALSE"="grey")
+  ) +
+  scale_x_continuous(
+    limits=c(-8.6,8.6), expand=c(0,0),
+    breaks = c(-8, -4, 0, 4, 8)) +
+  scale_y_continuous(
+    limits=c(-0.4,16.5), expand=c(0,0)) +
+  theme_classic() + my_theme
+ggsave(
+  file.path(figures_dir, "batch2_volcano_plot_case-control.png"),
+  plot=p1,
+  dpi=600,
+  width=unit(4.5, "in"),
+  height=unit(3, "in")
+)
+tryCatch(save_source_data(p1, "batch2_volcano_plot_case-control"), error=function(e) message("source data not saved for batch2_volcano_plot_case-control: ", conditionMessage(e)))
+print(p1)
+```
+
+Mark genes to highlight
+
+```{r}
+chosen_genes <- c("ENSG00000091181","ENSG00000183625","ENSG00000118113","ENSG00000204936","ENSG00000173369")
+p1b <- ggplot(data=de_res_sepsis, aes(x=logFC, y=-log10(adj.P.Val))) +
+  geom_point(aes(color=(adj.P.Val<0.05)), size=0.2) +
+  geom_point(
+    data=de_res_sepsis[chosen_genes,],
+    color="red"
+  ) +
+  scale_color_manual(
+    values=c("TRUE"="black", "FALSE"="grey")
+  ) +
+  scale_x_continuous(
+    limits=c(-8.6,8.6), expand=c(0,0),
+    breaks = c(-8, -4, 0, 4, 8)) +
+  scale_y_continuous(
+    limits=c(-0.4,16.5), expand=c(0,0)) +
+  theme_classic() + my_theme
+print(p1b)
+```
+
+Plot select GSEA pathways.
+
+```{r}
+df_to_plot <- gsea_res_sepsis %>%
+  filter(
+    pathway %in%
+      c("REACTOME_INTERFERON_ALPHA_BETA_SIGNALING","REACTOME_INTERLEUKIN_4_AND_INTERLEUKIN_13_SIGNALING",
+        "REACTOME_NEUTROPHIL_DEGRANULATION","REACTOME_TOLL_LIKE_RECEPTOR_TLR1_TLR2_CASCADE",
+        "REACTOME_COMPLEMENT_CASCADE", "REACTOME_INTERFERON_GAMMA_SIGNALING",
+        "REACTOME_TCR_SIGNALING","REACTOME_SIGNALING_BY_THE_B_CELL_RECEPTOR_BCR",
+        "REACTOME_CLASS_I_MHC_MEDIATED_ANTIGEN_PROCESSING_PRESENTATION")
+  )
+
+p2 <- ggplot(data=df_to_plot, aes(x=NES, y=reorder(pathway, NES))) +
+  geom_col(aes(fill=padj<0.05), color="black", linewidth=0.4, width=0.7) +
+  geom_vline(xintercept=0) +
+  scale_x_continuous(
+    limits=c(-3,3), expand=c(0,0)
+  ) +
+  scale_fill_manual(
+    values=c("TRUE"="black", "FALSE"="white")
+  ) +
+  labs(x="GSEA normalized\nenrichment score", y="") +
+  theme_bw() + my_theme +
+  theme(
+    panel.border = element_rect(linewidth=1, fill=NA, colour="black")
+  )
+ggsave(
+  file.path(figures_dir, "batch2_gsea_plot_case-control.svg"),
+  plot=p2,
+  width=unit(10, "in"),
+  height=unit(3.2, "in")
+)
+tryCatch(save_source_data(p2, "batch2_gsea_plot_case-control"), error=function(e) message("source data not saved for batch2_gsea_plot_case-control: ", conditionMessage(e)))
+print(p2)
+```
+
+# Mortality
+
+## DE
+
+Adjust for age, sex and malnutrition
+
+```{r}
+print(table(metadata_case$case_control))
+print(table(metadata_case$death, metadata_case$malnut_mod_sev))
+```
+
+```{r}
+counts_case <- counts[,metadata_case$subject_id]
+```
+
+```{r}
+keep <- rowSums(edgeR::cpm(counts_case, log=FALSE)>=2) >= (0.2*ncol(counts_case))
+
+stopifnot(all(colnames(counts_case) == metadata_case$subject_id))
+
+design <- model.matrix(
+  ~ death + age + sex + malnut_mod_sev,
+  data=metadata_case
+)
+print(colnames(design))
+colnames(design)[2] <- "death"
+
+vwts <- voom(
+  counts_case[keep,], 
+  design=design,
+  normalize="quantile",
+  plot=TRUE
+)
+vfit <- lmFit(vwts)
+vfit <- eBayes(vfit)
+de_res_death <- topTable(
+  vfit,
+  coef = "death",
+  sort.by = "none", 
+  number = Inf
+)
+```
+
+Count the number of significant genes
+
+```{r}
+print(sum(de_res_death$adj.P.Val<0.05))
+```
+
+## GSEA
+
+```{r}
+# Gene rank
+gene_ranks <- de_res_death$t
+names(gene_ranks) <- rownames(de_res_death)
+gene_ranks <- sort(gene_ranks, decreasing=TRUE)
+  
+set.seed(0)
+gsea_res_death <- fgsea::fgseaMultilevel(
+  pathways = reactome_list,
+  stats = gene_ranks,
+  minSize = 15,
+  maxSize = 500,
+  nproc = 1
+)
+```
+
+## Export results
+
+```{r}
+write.csv(
+  de_res_death,
+  file.path(
+    results_path,
+    "20250925_DE_mortality_batch2.csv"
+  ),
+  row.names=TRUE
+)
+```
+
+```{r}
+data.table::fwrite(
+  gsea_res_death,
+  file=file.path(
+    results_path,
+    "20250925_GSEA_mortality_batch2.csv"
+  ),
+  sep=",",
+  sep2=c("", " ", "")
+)
+```
+
+## Plot
+
+Label the top 2 most significant genes on the non-survivor (orangered, logFC>0) side only.
+
+```{r}
+## Top 2 significant genes on the non-survivor (orangered) side: adj.P.Val<0.05
+## AND logFC>0 (up in non-survivors, since coef="death" and death=1 = non-survivor),
+## ranked by smallest adj.P.Val (most significant). Ties broken by largest logFC.
+top2_nonsurvivor_genes <- de_res_death %>%
+  tibble::rownames_to_column("ensembl_gene_id") %>%
+  dplyr::filter(adj.P.Val < 0.05, logFC > 0) %>%
+  dplyr::arrange(adj.P.Val, dplyr::desc(logFC)) %>%
+  dplyr::slice_head(n = 2)
+
+## Map Ensembl gene IDs to gene symbols for readable labels. Primary source is
+## org.Hs.eg.db (dynamic -- stays correct if the top 2 genes ever change after
+## reanalysis). known_symbol_map is a manual fallback confirmed by hand (via
+## Ensembl/Human Protein Atlas) for the two genes that are top-2 as of this
+## analysis -- ENSG00000152463 = OLAH, ENSG00000115590 = IL1R2 (the same IL1R2
+## that is the top hit throughout the CIBERSORTx immature-neutrophil results).
+## Falls back to the Ensembl ID itself only if neither source has a symbol.
+known_symbol_map <- c(
+  "ENSG00000152463" = "OLAH",
+  "ENSG00000115590" = "IL1R2"
+)
+
+if (requireNamespace("org.Hs.eg.db", quietly = TRUE)) {
+  symbol_map <- AnnotationDbi::mapIds(
+    org.Hs.eg.db::org.Hs.eg.db,
+    keys = top2_nonsurvivor_genes$ensembl_gene_id,
+    keytype = "ENSEMBL",
+    column = "SYMBOL",
+    multiVals = "first"
+  )
+} else {
+  symbol_map <- setNames(rep(NA_character_, nrow(top2_nonsurvivor_genes)), top2_nonsurvivor_genes$ensembl_gene_id)
+}
+top2_nonsurvivor_genes <- top2_nonsurvivor_genes %>%
+  dplyr::mutate(gene_label = dplyr::coalesce(
+    symbol_map[ensembl_gene_id],
+    known_symbol_map[ensembl_gene_id],
+    ensembl_gene_id
+  ))
+
+print(top2_nonsurvivor_genes %>% dplyr::select(ensembl_gene_id, gene_label, logFC, adj.P.Val))
+```
+
+```{r}
+## Y-axis ceiling is computed from the data (rather than a fixed 20) so that
+## the most significant genes -- like OLAH/IL1R2 here -- are never silently
+## clipped out of the plot (and their repel labels dropped with them) if a
+## reanalysis pushes -log10(adj.P.Val) past a hardcoded limit.
+y_max_death <- max(-log10(de_res_death$adj.P.Val), na.rm = TRUE) * 1.08
+
+p1 <- ggplot(data=de_res_death, aes(x=logFC, y=-log10(adj.P.Val))) +
+  geom_point(
+    data=. %>% filter(adj.P.Val>=0.05),
+    color="grey", size=0.2) +
+  geom_point(
+    data=. %>% filter(adj.P.Val<0.05),
+    aes(color=logFC>0), size=0.2) +
+  scale_color_manual(
+    values=c("TRUE"="orangered", "FALSE"="royalblue"),
+    labels=c("TRUE"="Non-survivors", "FALSE"="Survivors"),
+    name=NULL
+  ) +
+  ggrepel::geom_text_repel(
+    data = top2_nonsurvivor_genes,
+    aes(x = logFC, y = -log10(adj.P.Val), label = gene_label),
+    inherit.aes = FALSE,
+    color = "black", size = 3.5, family = "Arial", fontface = "italic",
+    min.segment.length = 0, segment.color = "grey40",
+    box.padding = 0.6, point.padding = 0.3, max.overlaps = Inf, seed = 123
+  ) +
+  scale_x_continuous(
+    limits=c(-5,5), expand=c(0,0),
+    breaks = c(-5, -2, 0, 2, 5)) +
+  scale_y_continuous(
+    limits=c(-0.5,y_max_death), expand=c(0,0)) +
+  theme_classic() + my_theme
+ggsave(
+  file.path(figures_dir, "batch2_volcano_plot_mortality.png"),
+  plot=p1,
+  dpi=600,
+  width=unit(4, "in"),
+  height=unit(3, "in")
+)
+tryCatch(save_source_data(p1, "batch2_volcano_plot_mortality"), error=function(e) message("source data not saved for batch2_volcano_plot_mortality: ", conditionMessage(e)))
+ggsave(
+  file.path(figures_dir, "batch2_volcano_plot_mortality.svg"),
+  plot=p1,
+  width=unit(4, "in"),
+  height=unit(3, "in")
+)
+tryCatch(save_source_data(p1, "batch2_volcano_plot_mortality"), error=function(e) message("source data not saved for batch2_volcano_plot_mortality: ", conditionMessage(e)))
+print(p1)
+```
+
+Plot select GSEA pathways.
+
+```{r}
+df_to_plot <- gsea_res_death %>%
+  filter(
+    pathway %in%
+      c("REACTOME_INTERFERON_ALPHA_BETA_SIGNALING","REACTOME_INTERLEUKIN_4_AND_INTERLEUKIN_13_SIGNALING",
+        "REACTOME_NEUTROPHIL_DEGRANULATION","REACTOME_TOLL_LIKE_RECEPTOR_TLR1_TLR2_CASCADE",
+        "REACTOME_COMPLEMENT_CASCADE", "REACTOME_INTERFERON_GAMMA_SIGNALING",
+        "REACTOME_TCR_SIGNALING","REACTOME_SIGNALING_BY_THE_B_CELL_RECEPTOR_BCR",
+        "REACTOME_CLASS_I_MHC_MEDIATED_ANTIGEN_PROCESSING_PRESENTATION")
+  )
+
+p2 <- ggplot(data=df_to_plot, aes(x=NES, y=reorder(pathway, NES))) +
+  geom_col(aes(color=NES>0, fill=NES>0, alpha=padj<0.05), linewidth=0.4, width=0.7) +
+  geom_vline(xintercept=0) +
+  scale_x_continuous(
+    limits=c(-3,3), expand=c(0,0)
+  ) +
+  scale_color_manual(
+    values=c("TRUE"="orangered", "FALSE"="royalblue")
+  ) +
+  scale_fill_manual(
+    values=c("TRUE"="orangered", "FALSE"="royalblue")
+  ) +
+  scale_alpha_manual(
+    values=c("TRUE"=1, "FALSE"=0)
+  ) +
+  labs(x="GSEA normalized\nenrichment score", y="") +
+  theme_bw() + my_theme +
+  theme(
+    panel.border = element_rect(linewidth=1, fill=NA, colour="black")
+  )
+ggsave(
+  file.path(figures_dir, "batch2_gsea_plot_mortality.svg"),
+  plot=p2,
+  width=unit(10, "in"),
+  height=unit(3.2, "in")
+)
+tryCatch(save_source_data(p2, "batch2_gsea_plot_mortality"), error=function(e) message("source data not saved for batch2_gsea_plot_mortality: ", conditionMessage(e)))
+ggsave(
+  file.path(figures_dir, "batch2_gsea_plot_mortality.png"),
+  plot=p2,
+  dpi=600,
+  width=unit(10, "in"),
+  height=unit(3.2, "in")
+)
+tryCatch(save_source_data(p2, "batch2_gsea_plot_mortality"), error=function(e) message("source data not saved for batch2_gsea_plot_mortality: ", conditionMessage(e)))
+print(p2)
+```
+
+Clean up the pathway names (drop the REACTOME_ prefix and underscores) and rebuild the
+legend using the same hand-drawn-legend approach as 27_gsea_mortality_batch2.R (the script
+that produced the polished panel used in the manuscript figure): solid orange/blue boxes for
+"Upregulated with mortality" / "Upregulated with survival", plus two direction-colored hollow
+boxes for "Not significant" / "(Padj > 0.05)". ggplot's automatic legend ties a key's size to
+its label's height, which distorts a legend mixing one-line and two-line labels -- drawing the
+rectangles and labels directly with grid at fixed cm coordinates avoids that entirely.
+
+```{r}
+gsea_pathway_labels <- c(
+  "REACTOME_NEUTROPHIL_DEGRANULATION"                              = "Neutrophil degranulation",
+  "REACTOME_INTERLEUKIN_4_AND_INTERLEUKIN_13_SIGNALING"            = "IL4 and IL13 signaling",
+  "REACTOME_TOLL_LIKE_RECEPTOR_TLR1_TLR2_CASCADE"                  = "TLR1:TLR2 cascade",
+  "REACTOME_COMPLEMENT_CASCADE"                                    = "Complement cascade",
+  "REACTOME_CLASS_I_MHC_MEDIATED_ANTIGEN_PROCESSING_PRESENTATION"  = "MHC I antigen presentation",
+  "REACTOME_SIGNALING_BY_THE_B_CELL_RECEPTOR_BCR"                  = "Signaling by BCR",
+  "REACTOME_TCR_SIGNALING"                                         = "TCR signaling",
+  "REACTOME_INTERFERON_GAMMA_SIGNALING"                            = "IFN-\u03b3 signaling",
+  "REACTOME_INTERFERON_ALPHA_BETA_SIGNALING"                       = "IFN-\u03b1/\u03b2 signaling"
+)
+
+df_to_plot_clean <- df_to_plot %>%
+  mutate(
+    pathway_label = gsea_pathway_labels[pathway],
+    category = dplyr::case_when(
+      padj < 0.05 & NES > 0 ~ "mortality_sig",
+      padj < 0.05 & NES < 0 ~ "survival_sig",
+      NES > 0                ~ "mortality_ns",
+      TRUE                   ~ "survival_ns"
+    ),
+    category = factor(
+      category,
+      levels = c("mortality_sig", "survival_sig", "mortality_ns", "survival_ns")
+    )
+  )
+
+## Same theme as the other GSEA panel figures in this style -- text size 17,
+## Arial -- kept local to this chunk so it doesn't affect any other plot in
+## this notebook.
+gsea_clean_theme <- theme(
+  plot.title = element_text(hjust = 0.5, size = 17, face = "plain"),
+  axis.text = element_text(size = 17, color = "black"),
+  text = element_text(size = 17, family = "Arial"),
+  panel.grid.major = element_blank(),
+  panel.grid.minor = element_blank(),
+  plot.margin = unit(c(0.3, 0.2, 0.7, 0), "cm")
+)
+
+## ---- Main bar plot, no legend ----
+p_main <- ggplot(
+  data = df_to_plot_clean,
+  aes(x = NES, y = reorder(pathway_label, NES))
+) +
+  geom_col(aes(fill = category, color = category), linewidth = 0.4, width = 0.7) +
+  geom_vline(xintercept = 0) +
+  scale_x_continuous(limits = c(-3, 3), expand = c(0, 0)) +
+  scale_fill_manual(
+    values = c(
+      "mortality_sig" = "orangered", "survival_sig" = "royalblue",
+      "mortality_ns"  = "white",     "survival_ns"   = "white"
+    )
+  ) +
+  scale_color_manual(
+    values = c(
+      "mortality_sig" = "orangered", "survival_sig" = "royalblue",
+      "mortality_ns"  = "orangered", "survival_ns"   = "royalblue"
+    )
+  ) +
+  labs(
+    x = "GSEA normalized\nenrichment score",
+    y = "",
+    title = "Validation Cohort"
+  ) +
+  theme_bw() +
+  gsea_clean_theme +
+  theme(
+    panel.border = element_rect(linewidth = 1, fill = NA, colour = "black"),
+    legend.position = "none"
+  )
+
+## ---- Hand-drawn legend swatches ----
+make_legend_grob <- function(rows, keywidth_cm, keyheight_cm, row_gap_cm = 0.5,
+                              text_size = 17, font = "Arial") {
+  n <- length(rows)
+  line_height_cm <- text_size / 72 * 2.54 * 1.05
+  row_heights_cm <- vapply(rows, function(r) {
+    n_lines <- length(strsplit(r$label, "\n")[[1]])
+    max(keyheight_cm, n_lines * line_height_cm)
+  }, numeric(1))
+  total_height_cm <- sum(row_heights_cm) + row_gap_cm * (n - 1)
+  y_tops_cm <- total_height_cm - c(0, cumsum(row_heights_cm + row_gap_cm)[-n])
+  y_centers_cm <- y_tops_cm - row_heights_cm / 2
+
+  grobs <- list()
+  for (i in seq_len(n)) {
+    r <- rows[[i]]
+    grobs[[length(grobs) + 1]] <- grid::rectGrob(
+      x = unit(keywidth_cm / 2, "cm"), y = unit(y_centers_cm[i], "cm"),
+      width = unit(keywidth_cm, "cm"), height = unit(keyheight_cm, "cm"),
+      gp = grid::gpar(
+        fill = r$fill,
+        col = if (is.null(r$border)) NA else r$border,
+        lwd = if (is.null(r$border)) 0 else 1
+      )
+    )
+    grobs[[length(grobs) + 1]] <- grid::textGrob(
+      r$label, x = unit(keywidth_cm + 0.15, "cm"), y = unit(y_centers_cm[i], "cm"),
+      just = c("left", "center"),
+      gp = grid::gpar(fontsize = text_size, fontfamily = font, lineheight = 0.95)
+    )
+  }
+  grid::gTree(
+    children = do.call(grid::gList, grobs),
+    vp = grid::viewport(width = unit(5.5, "cm"), height = unit(total_height_cm, "cm"))
+  )
+}
+
+legend_filled <- make_legend_grob(
+  rows = list(
+    list(fill = "orangered", label = "Upregulated\nwith mortality"),
+    list(fill = "royalblue", label = "Upregulated\nwith survival")
+  ),
+  keywidth_cm = 1.0, keyheight_cm = 0.4
+)
+
+legend_hollow <- make_legend_grob(
+  rows = list(
+    list(fill = "white", border = "orangered", label = "Not significant"),
+    list(fill = "white", border = "royalblue", label = "(Padj > 0.05)")
+  ),
+  keywidth_cm = 1.0, keyheight_cm = 0.4
+)
+
+legend_stack <- cowplot::plot_grid(
+  NULL, legend_filled, legend_hollow, NULL,
+  ncol = 1, rel_heights = c(1.5, 1, 1, 1.5)
+)
+
+## White backing rect avoids a faint gray seam ragg can draw at the boundary
+## between the two plot_grid cells.
+p2_clean <- cowplot::ggdraw(xlim = c(0, 1), ylim = c(0, 1)) +
+  cowplot::draw_grob(grid::rectGrob(gp = grid::gpar(fill = "white", col = NA))) +
+  cowplot::draw_plot(
+    cowplot::plot_grid(p_main, legend_stack, ncol = 2, rel_widths = c(4, 1.6))
+  )
+
+ggsave(
+  file.path(figures_dir, "batch2_gsea_plot_mortality_clean.png"),
+  plot=p2_clean,
+  dpi=600,
+  width=unit(8, "in"),
+  height=unit(5, "in")
+)
+tryCatch(save_source_data(p2_clean, "batch2_gsea_plot_mortality_clean"), error=function(e) message("source data not saved for batch2_gsea_plot_mortality_clean: ", conditionMessage(e)))
+ggsave(
+  file.path(figures_dir, "batch2_gsea_plot_mortality_clean.svg"),
+  plot=p2_clean,
+  width=unit(8, "in"),
+  height=unit(5, "in")
+)
+tryCatch(save_source_data(p2_clean, "batch2_gsea_plot_mortality_clean"), error=function(e) message("source data not saved for batch2_gsea_plot_mortality_clean: ", conditionMessage(e)))
+print(p2_clean)
+```
+
+
+
