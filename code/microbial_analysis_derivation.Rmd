@@ -1,0 +1,1781 @@
+---
+title: "PSFI mNGS microbial analysis (plasma DNA-seq and whole-blood RNA-seq)"
+output: html_document
+---
+
+Plasma DNA-seq and whole-blood RNA-seq metagenomic (mNGS) analyses of the derivation cohort (batch 1), starting from the background-corrected (NBM) tables in `input/`. Plasma DNA-seq: bacterial and viral pathogen calls, bacterial pathogen mass, diversity and dominance, the DNA virome, detection by mNGS or blood culture with Fisher tests against mortality, and the Bray-Curtis PCoA with PERMANOVA (Fig 2A-F, Supp Fig 3A). Whole-blood RNA-seq: virus calls, Fisher tests and the RNA virome mass (Fig 2G, Supp Fig 3B). The last section lists the pathogens called in each patient. Tables are written to `output/results/`, figures to `output/figures/` with their source data and plot objects.
+
+# Load packages
+
+```{r, results="hide"}
+library(tidyverse)
+library(patchwork)
+
+source("idseqr.R")
+
+which_script <- "microbial_analysis_derivation.Rmd"
+# ERCC spike-in amount added per sample (pg): used to convert reads to mass (mass = reads x pg / total ERCC reads)
+ercc_pg_dna <- 12.5  # plasma DNA-seq
+ercc_pg_rna <- 25    # whole blood RNA-seq
+# Derivation cohort (batch 1) only. Outputs go to output/results/ and output/figures/.
+source("cohort_setup.R")  # defines the paths (cohort_dir, data_dir, results_dir, figures_dir, ...), the cohort lists, clinical_all and the figure settings
+```
+
+How the two sample tables were made. `plasma_sample_derivation.csv` and
+`whole_blood_sample_derivation.csv` keep only what this script uses from the CZID sample overviews
+(sample name, total ERCC reads, water-control and taxon-report flags) plus the subject ID and library type from
+`metadata.csv`. The plasma table lists the libraries of the 309 analysed cases, 33 healthy controls and 44 water controls.The full CZID
+sample overviews (read counts and other sequencing QC per library) are not released, so this code is shown for
+reference and is not run.
+
+```{r make_sample_tables, eval=FALSE}
+# Reference only (not run, the full CZID sample overviews are not released). The tables are written to input/.
+czid_dir <- "path/to/CZID_sample_overviews"
+lib_out_dir <- data_dir
+
+# Library type: water control, sepsis case (case_control = 1 in metadata.csv) or healthy control
+library_type <- function(water, subject_id) {
+  cc <- clinical_all$case_control[match(subject_id, clinical_all$subject_id)]
+  dplyr::case_when(water ~ "water control", cc %in% "1" ~ "sepsis case", TRUE ~ "healthy control")
+}
+
+# ---- Plasma DNA-seq libraries of the analysed patients (386: 309 cases, 33 healthy controls, 44 water controls) ----
+czid_plasma <- read.csv(file.path(czid_dir, "czid_summary_plasma_derivation.csv"), stringsAsFactors = FALSE)
+libs_plasma <- czid_plasma %>%
+  mutate(subject_id = unname(plasma_sample_subject[sample_name]),   # water controls have no subject
+         sample_type = library_type(water_control == "Yes", subject_id)) %>%
+  dplyr::select(sample_name, subject_id, sample_type, total_ercc_reads, water_control)
+write.csv(libs_plasma, file.path(lib_out_dir, "plasma_sample_derivation.csv"), row.names = FALSE, na = "")
+
+# ---- Whole-blood RNA-seq libraries, derivation run (377: 325 cases, 36 healthy controls, 16 water controls) ----
+czid_wb <- read.csv(file.path(czid_dir, "czid_summary_whole_blood_derivation.csv"), stringsAsFactors = FALSE)
+libs_wb <- czid_wb %>%
+  mutate(water = grepl("water", sample_name, ignore.case = TRUE),
+         subject_id = ifelse(water, NA, gsub("-.*", "", stringr::str_split_i(sample_name, "_", 3))),
+         sample_type = library_type(water, subject_id)) %>%
+  dplyr::select(sample_name, subject_id, sample_type, total_ercc_reads, taxon_report_available)
+write.csv(libs_wb, file.path(lib_out_dir, "whole_blood_sample_derivation.csv"), row.names = FALSE, na = "")
+```
+
+How the two NBM files were generated. The CZID taxon reports are not released, so this code is shown for reference
+and is not run (`eval = FALSE`). Both files are written as .csv and then compressed to .csv.gz (with `R.utils::gzip`).
+
+```{r eval=FALSE}
+# Reference only (not run, the CZID taxon reports are not released). The exports would be written to input/.
+nbm_out_dir <- data_dir
+
+# ---- Plasma DNA-seq NBM (plasma_DNAseq_mNGS_NBM.csv.gz) ----
+# One CZID taxon report per plasma library (386 libraries: 309 cases, 33 healthy controls, 44 water controls);
+# library-level information (water_control, total_ercc_reads) comes from plasma_sample_derivation.csv.
+
+plasma_meta <- read.csv(file.path(derivation_dir, "plasma_sample_derivation.csv"), stringsAsFactors = FALSE)
+microbe_reports <- read_reports(
+  "path/to/CZID_taxon_reports_plasma_DNAseq_derivation",
+  tax_level = 1)
+microbe_reports <- microbe_reports %>% filter(sample_name %in% plasma_meta$sample_name)
+stopifnot(all(plasma_meta$sample_name %in% microbe_reports$sample_name))
+
+# Pre-filter: remove the listed genera except the listed species
+exclude_list <- read.csv(file.path(derivation_dir, "plasma_DNAseq_mNGS_prefiltering_list.csv"), check.names = FALSE)
+temp1 <- exclude_list %>% pull(`Genus to exclude`)
+temp1 <- temp1[!is.na(temp1)]
+genus_regex <- paste0("\\b(", paste(temp1, collapse = "|"), ")\\b")
+temp2 <- exclude_list %>% pull(`Species to retain (discard all species in genus except these)`)
+temp2 <- temp2[!is.na(temp2)]
+microbe_reports_2 <- microbe_reports %>%
+  filter((!grepl(genus_regex, name)) | (name %in% temp2))
+
+# NBM background correction fitted on the water controls, normalised to ERCC reads (no batches)
+controls <- plasma_meta %>% filter(water_control == "Yes") %>% pull(sample_name)
+ercc_reads <- plasma_meta$total_ercc_reads
+names(ercc_reads) <- plasma_meta$sample_name
+microbe_reports_2 <- filter_background(
+  microbe_reports_2,
+  controls = controls,
+  normalization = ercc_reads) %>%
+  filter(category %in% c("viruses", "bacteria", "eukaryota")) %>%
+  group_by(sample_name) %>%
+  mutate("p_adj" = p.adjust(p_val, method = "BH")) %>%   # BH correction within each sample
+  ungroup()
+
+# Export, then compress to .csv.gz
+write.csv(microbe_reports_2, file.path(nbm_out_dir, "plasma_DNAseq_mNGS_NBM.csv"), row.names = FALSE)
+R.utils::gzip(file.path(nbm_out_dir, "plasma_DNAseq_mNGS_NBM.csv"),
+               destname = file.path(nbm_out_dir, "plasma_DNAseq_mNGS_NBM.csv.gz"), overwrite = TRUE, remove = FALSE)
+```
+
+```{r eval=FALSE}
+# ---- Whole-blood RNA-seq NBM (wholeblood_RNAseq_mNGS_NBM_derivation.csv.gz) ----
+# Fitted on the derivation sequencing run (Seq154) only: the 361 derivation libraries (325 cases, 36 healthy
+# controls) and the 16 water controls run with them (377 libraries, in whole_blood_sample_derivation.csv).
+# The validation run is not part of this model.
+
+overviews <- read.csv(file.path(derivation_dir, "whole_blood_sample_derivation.csv"), stringsAsFactors = FALSE)
+microbe_reports <- read_reports(
+  "path/to/CZID_taxon_reports_wholeblood_RNAseq_seq154_derivation",
+  tax_level = 1)
+overviews <- overviews %>%
+  mutate(water_control = if_else(grepl("water", sample_name, ignore.case = TRUE), "Yes", "No"))
+
+# Keep libraries that have both an overview row and a taxon report
+common_samples <- intersect(microbe_reports$sample_name, overviews$sample_name)
+overviews <- overviews %>% filter(sample_name %in% common_samples)
+microbe_reports <- microbe_reports %>% filter(sample_name %in% common_samples)
+
+# NBM background correction fitted on the water controls, normalised to ERCC reads (one run, so no batches)
+controls <- overviews %>% filter(water_control == "Yes") %>% pull(sample_name)
+ercc_reads <- overviews$total_ercc_reads
+names(ercc_reads) <- overviews$sample_name
+microbe_reports_nbm <- filter_background(
+  microbe_reports,
+  controls = controls,
+  regularize_bg = FALSE,
+  normalization = ercc_reads) %>%
+  filter(category %in% c("viruses", "bacteria", "eukaryota")) %>%
+  group_by(sample_name) %>%
+  mutate("p_adj" = p.adjust(p_val, method = "BH")) %>%   # BH correction within each sample
+  ungroup()
+
+# Export, then compress to .csv.gz
+write.csv(microbe_reports_nbm, file.path(nbm_out_dir, "wholeblood_RNAseq_mNGS_NBM_derivation.csv"), row.names = FALSE)
+R.utils::gzip(file.path(nbm_out_dir, "wholeblood_RNAseq_mNGS_NBM_derivation.csv"),
+               destname = file.path(nbm_out_dir, "wholeblood_RNAseq_mNGS_NBM_derivation.csv.gz"), overwrite = TRUE, remove = FALSE)
+```
+
+```{r}
+# This script starts from the background-corrected (NBM) tables in input/: plasma_DNAseq_mNGS_NBM.csv.gz in
+# input/ and wholeblood_RNAseq_mNGS_NBM_derivation.csv.gz. They were made from the CZID taxon reports (genus
+# pre-filter for plasma DNA, negative binomial background correction with the water controls).
+nbm_dna_file <- file.path(data_dir, "plasma_DNAseq_mNGS_NBM.csv.gz")
+nbm_rna_file <- file.path(data_dir, "wholeblood_RNAseq_mNGS_NBM_derivation.csv.gz")
+```
+
+Virus reporting rules (used by the plasma DNA and whole-blood RNA sections below): the CZID virus list and the Anelloviridae rule.
+
+```{r}
+# A viral hit is reported if the taxon is on the CZID virus list OR it is an Anelloviridae
+# taxon (torque teno viruses and related species, which are not on the CZID list).
+# The Anelloviridae pattern is applied to viruses only (category == "viruses"), because it
+# would otherwise also match bacteria such as "[Ruminococcus] torques".
+
+anello_regex <- "anello|torque|TTV|\\bSEN virus"
+
+is_anello <- function(name) {
+  grepl(anello_regex, name, ignore.case = TRUE)
+}
+
+# ---- Virus reporting rule ----
+# A virus is reported if it is on the CZID virus list (input/CZID_virus_list.csv)
+# OR it is an Anelloviridae taxon.
+load_czid_list <- function(path) {
+  read.csv(path, check.names = FALSE, stringsAsFactors = FALSE)  # columns: Pathogen, Tax ID
+}
+
+is_czid_virus <- function(name, tax_id, czid_list) {
+  listed <- unique(czid_list$Pathogen)
+  u <- unique(name)
+  parent_ok <- u[vapply(u, function(n) !is.na(n) && any(startsWith(n, paste0(listed, " "))),
+                        logical(1))]
+  (name %in% listed) | (tax_id %in% czid_list[["Tax ID"]]) | (name %in% parent_ok)
+}
+
+# Use on viruses only (filter category == "viruses" first).
+is_reportable_virus <- function(name, tax_id, czid_list) {
+  is_czid_virus(name, tax_id, czid_list) | is_anello(name)
+}
+
+czid_list <- load_czid_list(file.path(data_dir, "CZID_virus_list.csv"))  # CZID virus list (251 pathogens)
+```
+
+Helper to export the data behind each figure panel (source data). Writes one CSV
+per panel to `output/results/source_data/`.
+
+```{r}
+save_source_data <- function(p, name, out_dir = NULL) {
+  if (is.null(out_dir)) {
+    out_dir <- file.path(results_dir, "source_data")
+  }
+  dir.create(out_dir, recursive = TRUE, showWarnings = FALSE)
+  # patchwork: earlier panels are stored in p$patches$plots, the last one is p
+  panels <- c(p$patches$plots, list(p))
+  for (i in seq_along(panels)) {
+    pl <- panels[[i]]
+    # one csv per panel: the plot's own data; only if the plot has none, fall back to layer data
+    dfs <- list(pl$data)
+    if (!(is.data.frame(dfs[[1]]) && nrow(dfs[[1]]) > 0)) {
+      dfs <- lapply(pl$layers, function(l) l$data)
+    }
+    dfs <- dfs[vapply(dfs, function(d) is.data.frame(d) && nrow(d) > 0, logical(1))]
+    dfs <- dfs[!duplicated(dfs)]
+    for (k in seq_along(dfs)) {
+      d <- as.data.frame(dfs[[k]])
+      d[] <- lapply(d, function(x) {
+        if (is.list(x)) vapply(x, function(v) paste(v, collapse = " "), "") else x
+      })
+      if (is.character(attr(d, "row.names"))) d <- cbind(row_id = rownames(d), d)
+      fn <- sprintf("%s_panel%d%s.csv", name, i, if (k > 1) paste0("_", k) else "")
+      write.csv(d, file.path(out_dir, fn), row.names = FALSE)
+    }
+  }
+  invisible(NULL)
+}
+```
+
+Specify ggplot2 theme
+
+```{r}
+# General theme
+my_theme <- theme(
+    plot.title = element_text(hjust = 0.5, size=FIG_TEXT_PT, face="plain"),
+    axis.text = element_text(size=FIG_TEXT_PT, color="black"),
+    text = element_text(size=FIG_TEXT_PT, family="Arial"),
+    panel.grid.major = element_blank(),
+    panel.grid.minor = element_blank(),
+    plot.margin = unit(c(0.3,1,0.7,0), "cm")
+  )
+
+# ---- Helpers for the manuscript-style figure panels ----
+# P-value text for panel subtitles
+fmt_pw <- function(p) ifelse(p < 0.001, "P < 0.001", sprintf("P = %.3f", p))  # rounded to 3 decimals
+# Supp Fig 3: P with 2 significant figures (0.025, 0.0053); used only for the two virome mass panels
+fmt_pw2 <- function(p) ifelse(p < 0.001, "P < 0.001", paste0("P = ", formatC(p, format = "fg", digits = 2, flag = "#")))
+
+# Boxplot panel: title, P value subtitle, Survival / Mortality labels
+box_panel <- function(p, title, p_value, fmt = fmt_pw) {
+  p + labs(title = title, subtitle = fmt(p_value), x = NULL) +
+    scale_x_discrete(labels = c("0" = "Survival", "1" = "Mortality")) +
+    theme(plot.subtitle = element_text(hjust = 0.5, size = FIG_TEXT_PT, family = "Arial"))
+}
+
+# Virus names as in the manuscript figure (CMV, HHV-4, ...); other names are left unchanged
+short_virus <- function(x) {
+  dplyr::case_when(
+    grepl("betaherpesvirus 5|cytomegalo", x, ignore.case = TRUE) ~ "CMV",
+    grepl("gammaherpesvirus 4|lymphocryptovirus|humangamma4", x, ignore.case = TRUE) ~ "HHV-4",
+    grepl("adenovirus", x, ignore.case = TRUE) ~ "HAdV",
+    grepl("alphaherpesvirus 1|simplexvirus|humanalpha1", x, ignore.case = TRUE) ~ "HSV-1",
+    grepl("pegivirus", x, ignore.case = TRUE) ~ "Pegivirus",
+    grepl("betaherpesvirus 6|herpesvirus 6", x, ignore.case = TRUE) ~ "HHV-6",
+    grepl("parvovirus|erythroparvovirus", x, ignore.case = TRUE) ~ "Parvovirus B19",
+    grepl("morbillivirus|measles", x, ignore.case = TRUE) ~ "Measles V",
+    grepl("immunodeficiency virus 1", x, ignore.case = TRUE) ~ "HIV-1",
+    TRUE ~ x
+  )
+}
+
+# One complete panel: detection rate (butterfly bars) next to the odds ratio, one title
+combine_prev_or <- function(pa, pb, title, abbr = c("none", "bacteria", "virus"), xlab = "Detection rate (%)", title_down = FALSE) {
+  abbr <- match.arg(abbr)
+  n <- length(unique(pa$data$name))
+  # extra room below the lowest bar (same in both panels, so the rows stay aligned) for the
+  # "Survival" / "Mortality" labels, which sit inside the bar panel at the bottom
+  y_exp <- expansion(add = c(1.1, 0.6))
+  black_border <- theme(panel.border = element_rect(colour = "black", fill = NA))
+  pa <- pa + black_border
+  pb <- pb + black_border
+  pa <- pa + labs(x = xlab, y = NULL, title = NULL) +
+    annotate("text", x = -Inf, y = -Inf, label = "Survival", hjust = -0.1, vjust = -0.6, color = "royalblue",
+             fontface = "bold", size = FIG_TEXT_PT/ggplot2::.pt, family = "Arial") +
+    annotate("text", x = Inf, y = -Inf, label = "Mortality", hjust = 1.1, vjust = -0.6, color = "orangered",
+             fontface = "bold", size = FIG_TEXT_PT/ggplot2::.pt, family = "Arial") +
+    theme(plot.margin = unit(c(0.3, 0.3, 0.3, 0.2), "cm"))
+  pa <- pa + switch(abbr,
+    none     = scale_y_discrete(expand = y_exp),
+    bacteria = scale_y_discrete(labels = function(x) parse(text = paste0("italic(\"", sub("^([A-Z])[a-z]+ ([a-z])", "\\1. \\2", x), "\")")), expand = y_exp),   # species names in italics, "Klebsiella pneumoniae" -> "K. pneumoniae" (self-contained, so the saved plot object does not depend on a helper in the session)
+    virus    = scale_y_discrete(labels = short_virus, expand = y_exp))
+  pb <- pb + labs(y = NULL, title = NULL) + scale_y_discrete(expand = y_exp, drop = FALSE) +  # drop = FALSE keeps an empty row for a virus whose OR is not drawn (Fig 2G, HIV-1)
+    theme(axis.text.y = element_blank(), axis.ticks.y = element_blank(),
+          plot.margin = unit(c(0.3, 0.5, 0.3, 0.1), "cm"))
+  (pa + pb + plot_layout(widths = c(1.3, 1))) +
+    plot_annotation(title = title,
+                    theme = theme(plot.title = element_text(hjust = 0.5, size = FIG_TEXT_PT, family = "Arial",
+                                                            # title_down: title a little lower (more space above, less below); total height unchanged
+                                                            margin = if (title_down) margin(t = 4, b = 1.5) else margin(t = 0, b = 5.5))))
+}
+
+# Fisher exact test of detection vs mortality for every taxon (cases only, two-sided). `df` has one row per case and
+# taxon with `name`, `death` ("0" survived / "1" died) and `detected` (0/1). Returns the 2x2 counts (n11 = detected and
+# died, n10 = detected and survived, n01 = not detected and died, n00 = not detected and survived), the odds ratio with
+# its 95% CI, the P value and the BH-adjusted P across all taxa tested.
+fisher_by_taxon <- function(df) {
+  df %>%
+    group_by(name) %>%
+    summarize(
+      n11 = sum(detected == 1 & death == "1"),
+      n10 = sum(detected == 1 & death == "0"),
+      n01 = sum(detected == 0 & death == "1"),
+      n00 = sum(detected == 0 & death == "0")
+    ) %>%
+    rowwise() %>%
+    mutate(
+      ft      = list(fisher.test(matrix(c(n11, n01, n10, n00), nrow = 2))),
+      p_value = ft$p.value,
+      or      = ft$estimate,
+      ci_low  = ft$conf.int[1],
+      ci_high = ft$conf.int[2]
+    ) %>%
+    dplyr::select(-ft) %>%
+    ungroup() %>%
+    mutate(p_adj = p.adjust(p_value, method = "BH"))
+}
+```
+
+Session info
+
+```{r}
+sessionInfo()
+```
+
+Remember the objects defined by the setup chunks, so each later section can start from a clean environment.
+
+```{r}
+setup_objects <- ls()
+```
+
+# Utility functions
+
+```{r}
+# Adapted from https://github.com/eranmick/pediatric-mNGS-LRTI-classifier/blob/main/code/06-microbe_viral_hits_and_RBM.R
+apply_rbm <- function(df) {
+  nt_rpm_values <- df %>%
+    dplyr::select(sample_name, name, tax_id, genus_tax_id, nt_count, nt_rpm, genus_sum_nt_rpm) %>%
+    arrange(dplyr::desc(nt_rpm))
+
+  if (nrow(nt_rpm_values) > 15) {
+    nt_rpm_values <- nt_rpm_values[seq(1,15),]  # restrict analysis to the top 15 organisms
+  }
+
+  # Round the drops to 6 decimals so that exactly tied drop-offs are decided by taxon order (the first one) and not by
+  # floating-point noise, which would make the result depend on the precision of the NBM file.
+  x <- round(-diff(nt_rpm_values$nt_rpm), 6)  # identify the index of the maximum drop-off in rpM values
+  if (length(x) == 0) {  # this happens when there is only a single taxon in nt_rpm_values, so differences can't be calculated
+    top_orgs <- nt_rpm_values  # in which case, we return that single taxon
+  } else {
+    top_orgs <- nt_rpm_values[seq(1, which.max(x)), ]  # o/w, we return all the taxa until the maximum drop-off index
+  }
+
+  return(top_orgs)
+}
+```
+
+# Import data
+
+Import clean metadata
+
+```{r}
+# CZID library metrics of the plasma libraries; subject_id and the clinical variables (sex, age, malnutrition,
+# case_control, death) are added from input/metadata.csv
+metadata <- read_plasma_metadata(
+  file.path(derivation_dir,  "plasma_sample_derivation.csv")
+)
+
+# Convert subject_id to characters
+metadata <- metadata %>%
+  mutate(across(c(subject_id, case_control, death), as.character))
+
+metadata <- metadata %>%
+  filter(is.na(case_control) | case_control != "1" | subject_id %in% cohort_subjects)
+
+# plasma analyses: the 309 plasma case samples on the cohort list
+stopifnot(sum(metadata$case_control == "1", na.rm = TRUE) == 309)
+```
+
+# Background-corrected table
+
+Plasma DNA-seq detections after the genus pre-filter and negative binomial background correction (made from the CZID
+taxon reports): the 309 cases.
+
+```{r}
+microbe_reports_2 <- read.csv(nbm_dna_file, stringsAsFactors=FALSE) %>%
+  filter(sample_name %in% metadata$sample_name)
+print(dim(microbe_reports_2))
+```
+
+# Known sepsis pathogens
+
+We filter for bacterial and viral pathogens using 2 different lists:
+* Bacterial pathogens: include_list_b
+* Viral pathogens: list of viral pathogens curated by CZID (https://czid.org/pathogen_list)
+
+```{r}
+# Bacteria
+pathogen_list_b <- readxl::read_excel(
+  file.path(data_dir, "PSFI_plasmaDNA_bacteria_RBM_include_list.xlsx")
+)
+print(head(pathogen_list_b))
+```
+
+# Pathogen detection
+
+Add total ERCC read counts for mass calculation
+
+```{r}
+microbe_reports_2 <- microbe_reports_2 %>%
+  left_join(metadata %>% dplyr::select(sample_name, total_ercc_reads),
+            by="sample_name")
+```
+
+Plasma cases used in the mass and detection tests
+
+```{r}
+print(table(metadata$death[metadata$case_control == "1"]))
+```
+
+## Bacteria
+
+Use rule-based model (RBM)
+
+```{r}
+reports_b <- microbe_reports_2 %>%
+  filter(category %in% c("bacteria")) %>%
+  filter(p_adj<0.05)
+
+# For storing the results
+rbm_results_b <- list()
+
+# loop through all the samples and apply the RBM
+for(sn in unique(reports_b$sample_name)){
+
+  report <- reports_b %>%
+    dplyr::filter(
+      (sample_name == sn) & (genus_tax_id > 0)  # require a genus taxid (removes "uncultured bacteria")
+    )
+
+  # calculate genus level nt_rpm
+  report <- report %>%
+    group_by(genus_tax_id) %>%
+    mutate(genus_sum_nt_rpm = sum(nt_rpm)) %>%
+    ungroup()
+
+  # select the top species within each genus by nt_rpm
+  top_species_in_genus_report <- report %>%
+    group_by(genus_tax_id) %>%
+    slice_max(nt_rpm, n=1, with_ties=TRUE) %>%
+    ungroup()
+
+  if(nrow(top_species_in_genus_report) > 0) {
+    result <- apply_rbm(top_species_in_genus_report)
+    rbm_results_b[[sn]] <- result
+  }
+}
+
+rbm_results_b <- bind_rows(rbm_results_b)
+```
+
+Calculate the mean and S.D. of each taxon mass based on healthy samples
+
+```{r}
+# healthy sample name
+healthy_samples <- metadata %>%
+  filter(case_control=="0") %>%
+  pull(sample_name)
+
+# Mean and sd of controls
+mean_sd_controls <- microbe_reports_2 %>%
+  filter(sample_name %in% healthy_samples) %>%
+  dplyr::select(sample_name, name, nt_count, total_ercc_reads) %>%
+  mutate(log_mass_ = log1p(nt_count/total_ercc_reads*1e9)) %>%
+  pivot_wider(names_from=sample_name, values_from=log_mass_, values_fill=0, id_cols=name) %>%
+  mutate(
+    mean_ = rowMeans(across(where(is.numeric))),
+    sd_   = apply(across(where(is.numeric) & (!mean_)), 1, sd)
+  ) %>%
+  dplyr::select(name, mean_, sd_)
+```
+
+Calculate Z-score for all bacterial taxa
+
+```{r}
+zscore_all <- microbe_reports_2 %>%
+  dplyr::select(sample_name, name, nt_count, total_ercc_reads) %>%
+  mutate(log_mass_ = log1p(nt_count/total_ercc_reads*1e9)) %>%
+  left_join(mean_sd_controls, by="name") %>%
+  mutate(zscore_ = (log_mass_ - mean_) / sd_)
+```
+
+Add Z-score to the RBM results
+
+```{r}
+rbm_results_b <- rbm_results_b %>%
+  left_join(
+    zscore_all %>% dplyr::select(sample_name, name, zscore_),
+    by=c("sample_name", "name")
+  )
+```
+
+Check the calls against the bacteria pathogen list, nt_count>10, and Z-score >=1.
+NaN Z-scores are discarded
+
+```{r}
+print(dim(rbm_results_b))
+regex_filter_b <- paste0("\\b(", paste(pathogen_list_b$name, collapse="|"), ")\\b")
+
+bacteria_pathogens <- rbm_results_b %>%
+  filter(grepl(regex_filter_b, name)) %>%
+  filter((nt_count>10) & (zscore_>=1))
+
+print(dim(bacteria_pathogens))
+```
+
+## Virus
+
+A viral hit is reported if the taxon is on the CZID virus list or is Anelloviridae (rule defined in the virus reporting rules chunk at the top), with p_adj < 0.05, nt_rpm > 0.1 and nr_rpm > 0, in sepsis cases only (healthy and water controls are not called).
+
+```{r}
+virus_pathogens <- microbe_reports_2 %>%
+  filter(sample_name %in% metadata$sample_name[metadata$case_control == "1"]) %>%  # cases only
+  filter(category %in% c("viruses")) %>%
+  filter(is_reportable_virus(name, tax_id, czid_list)) %>%  # CZID virus list OR Anelloviridae
+  filter((p_adj<0.05) & (nt_rpm>0.1) & (nr_rpm>0))
+
+print(dim(virus_pathogens))
+```
+
+## Export results
+
+```{r}
+write.csv(
+  bacteria_pathogens,
+  file.path(results_dir, "plasma_DNAseq_mNGS_bacteria_pathogens.csv"),
+  row.names=FALSE
+)
+write.csv(
+  virus_pathogens,
+  file.path(results_dir, "plasma_DNAseq_mNGS_virus_pathogens.csv"),
+  row.names=FALSE
+)
+```
+
+# Correlation with mortality
+
+## Bacteria pathogen mass
+
+```{r}
+bacteria_pathogens_mass <- bacteria_pathogens %>%
+  pivot_wider(names_from=name, values_from=nt_count, values_fill=0, id_cols=sample_name) %>%
+  mutate(sum_microbe_reads=rowSums(across(where(is.numeric)))) %>%
+  dplyr::select(sample_name, sum_microbe_reads) %>%
+  right_join(
+    metadata %>%
+    dplyr::select(sample_name, case_control, death, total_ercc_reads),
+    by="sample_name") %>%
+  filter(case_control=="1") %>%
+  replace_na(list(sum_microbe_reads = 0)) %>%
+  mutate(
+    microbe_mass=if_else(sum_microbe_reads == 0, 0, sum_microbe_reads*ercc_pg_dna/total_ercc_reads)
+  )
+
+# All cases with a pathogen mass (including zero-mass cases without diversity values), read by host_microbe_analysis.Rmd
+bacteria_pathogens_mass %>%
+  left_join(metadata %>% dplyr::select(sample_name, subject_id), by = "sample_name") %>%
+  dplyr::select(sample_name, subject_id, case_control, death, microbe_mass) %>%
+  write.csv(file.path(results_dir, "bacteria_pathogen_mass_all_cases.csv"), row.names = FALSE)
+```
+
+Plot
+
+```{r}
+p1 <- ggplot(
+  data=bacteria_pathogens_mass %>%
+    mutate(microbe_mass=if_else(microbe_mass==0, 1e-3, microbe_mass)),
+  aes(x=death, y=microbe_mass, color=death)) +
+  geom_boxplot(outlier.shape=NA, linewidth = BOX_LINEWIDTH, fatten = 1, staplewidth = 0.4, width=0.5) +
+  ggbeeswarm::geom_quasirandom(size=0.8) +
+  scale_y_log10() +
+  scale_color_manual(
+    values=c("1"="orangered", "0"="royalblue"),
+    guide="none"
+  ) +
+  labs(y="Mass (pg)",
+       title="Mass of bacterial pathogens") +
+  theme_classic() +
+  my_theme
+print(p1)
+```
+
+P value
+
+```{r}
+# Collect the mortality p-values (death vs survived) so they can be exported as a csv
+mortality_pvalues <- list()
+add_wilcox_row <- function(analysis, variable, data) {
+  w <- wilcox.test(as.formula(paste(variable, "~ death")), data = data)
+  g <- split(data[[variable]], data$death)
+  tibble::tibble(
+    analysis = analysis,
+    variable = variable,
+    test = "Wilcoxon rank-sum",
+    n_by_death = paste(names(g), lengths(g), sep = ":", collapse = "; "),
+    median_by_death = paste(names(g), signif(sapply(g, median, na.rm = TRUE), 4), sep = ":", collapse = "; "),
+    statistic_W = unname(w$statistic),
+    p_value = w$p.value
+  )
+}
+print(wilcox.test(microbe_mass ~ death, data=bacteria_pathogens_mass))
+mortality_pvalues[["mass"]] <- add_wilcox_row("Bacterial pathogen mass", "microbe_mass", bacteria_pathogens_mass)
+```
+
+## Bacterial diversity
+
+```{r}
+diversity_b <- microbe_reports_2 %>%
+  filter(category %in% c("bacteria")) %>%
+  filter(p_adj<0.05) %>%
+  pivot_wider(names_from=name, values_from=nt_rpm, values_fill=0, id_cols=sample_name) %>%
+  mutate(
+    shannon_index=vegan::diversity(dplyr::select(., !(sample_name)), index="shannon")
+  ) %>%
+  dplyr::select(sample_name, shannon_index) %>%
+  inner_join(
+    metadata %>%
+      dplyr::select(sample_name, case_control, death),
+    by="sample_name") %>%
+  filter(case_control=="1")
+```
+
+Plot
+
+```{r}
+p2 <- ggplot(data=diversity_b, aes(x=death, y=shannon_index, color=death)) +
+  geom_boxplot(outlier.shape=NA, linewidth = BOX_LINEWIDTH, fatten = 1, staplewidth = 0.4, width=0.5) +
+  ggbeeswarm::geom_quasirandom(size=0.8) +
+  scale_color_manual(
+    values=c("1"="orangered", "0"="royalblue"),
+    guide="none"
+  ) +
+  labs(y="Shannon Diversity Index",
+       title="Bacteria diversity") +
+  theme_classic() +
+  my_theme
+print(p2)
+```
+
+P value
+
+```{r}
+print(wilcox.test(shannon_index ~ death, data=diversity_b))
+mortality_pvalues[["diversity"]] <- add_wilcox_row("Bacterial diversity (Shannon)", "shannon_index", diversity_b)
+```
+
+## Bacterial dominance
+
+Calculate the McNaughton’s Dominance Index: proportion of the two most abundant species.
+
+```{r}
+# Calculate proportion of bacteria species
+dominance_b <- microbe_reports_2 %>%
+  filter(category %in% c("bacteria")) %>%
+  filter(p_adj<0.05) %>%
+  dplyr::select(sample_name, name, nt_count) %>%
+  group_by(sample_name) %>%
+  summarize(dominance_index = sum(tail(sort(nt_count), 2)) / sum(nt_count)) %>%
+  ungroup() %>%
+  inner_join(
+    metadata %>%
+      dplyr::select(sample_name, case_control, death),
+    by="sample_name") %>%
+  filter(case_control=="1")
+```
+
+Plot
+
+```{r}
+p2b <- ggplot(
+  data=dominance_b,
+  aes(x=death, y=dominance_index, color=death)) +
+  geom_boxplot(outlier.shape=NA, linewidth = BOX_LINEWIDTH, fatten = 1, staplewidth=0.4, width=0.5) +
+  ggbeeswarm::geom_quasirandom(size=0.8) +
+  scale_y_continuous(limits=c(0,1.02), expand=c(0,0)) +
+  scale_color_manual(
+    values = c("1"="orangered", "0"="royalblue"),
+    guide  = "none") +
+  labs(y     = "McNaughton's Dominance Index",
+       title = "Bacteria dominance") +
+  theme_classic() + my_theme
+print(p2b)
+```
+
+P value
+
+```{r}
+print(wilcox.test(dominance_index ~ death, data=dominance_b))
+mortality_pvalues[["dominance"]] <- add_wilcox_row("Bacterial dominance", "dominance_index", dominance_b)
+```
+
+## DNA virome mass
+
+Virome mass uses the same virus rule as the virus calls: taxa on the CZID virus list plus
+Anelloviridae (`is_reportable_virus()`), and the same cutoffs (p_adj < 0.05, nt_rpm > 0.1 and
+nr_rpm > 0).
+
+Calculate virome mass
+
+```{r}
+# Computed from the same background-corrected table as every other plasma analysis (the 309 patients).
+virome_mass <- microbe_reports_2 %>%
+  filter(category == "viruses", is_reportable_virus(name, tax_id, czid_list)) %>%
+  filter((p_adj<0.05) & (nt_rpm>0.1) & (nr_rpm>0)) %>%
+  pivot_wider(names_from=name, values_from=nt_count, values_fill=0, id_cols=sample_name) %>%
+  mutate(sum_microbe_reads=rowSums(across(where(is.numeric)))) %>%
+  dplyr::select(sample_name, sum_microbe_reads) %>%
+  right_join(
+    metadata %>%
+    dplyr::select(sample_name, subject_id, case_control, death, total_ercc_reads),
+    by="sample_name") %>%
+  filter(case_control=="1") %>%
+  replace_na(list(sum_microbe_reads = 0)) %>%
+  mutate(
+    microbe_mass=if_else(sum_microbe_reads == 0, 0, sum_microbe_reads*ercc_pg_dna/total_ercc_reads)
+  )
+```
+
+Plot
+
+```{r}
+p3 <- ggplot(
+  data=virome_mass %>%
+    mutate(microbe_mass=if_else(microbe_mass==0, 1e-7, microbe_mass)),
+  aes(x=death, y=microbe_mass, color=death)) +
+  geom_boxplot(outlier.shape=NA, linewidth = BOX_LINEWIDTH, fatten = 1, staplewidth = 0.4, width=0.5) +
+  ggbeeswarm::geom_quasirandom(size=0.8) +
+  scale_y_log10() +
+  scale_color_manual(
+    values=c("1"="orangered", "0"="royalblue"),
+    guide="none"
+  ) +
+  labs(y="Mass (pg)",
+       title="Mass of the DNA virome") +
+  theme_classic() +
+  my_theme
+print(p3)
+```
+
+P value
+
+```{r}
+print(table(virome_mass$death))  # expect 256 survived / 53 died (the 309)
+stopifnot(nrow(virome_mass) == 309)
+print(wilcox.test(microbe_mass ~ death, data=virome_mass))
+vm_dna_p <- add_wilcox_row("DNA virome mass (plasma)", "microbe_mass", virome_mass)
+print(vm_dna_p)
+write.csv(vm_dna_p, file.path(results_dir, "virome_mass_wilcoxon_pvalue_dna.csv"), row.names = FALSE)
+# per-patient table behind the DNA virome mass test (Supp Fig 3A)
+write.csv(
+  virome_mass %>%
+    dplyr::select(subject_id, sample_name, case_control, death, microbe_mass),
+  file.path(results_dir, "plasma_DNAseq_virome_mass_all_cases.csv"), row.names = FALSE)
+```
+
+## Export the data and the plots
+
+```{r}
+# Fig 2A dominance, 2B pathogen mass, 2C Shannon diversity (P = Wilcoxon rank-sum)
+pA <- box_panel(p2b, "Metagenome dominance", mortality_pvalues[["dominance"]]$p_value)
+pB <- box_panel(p1,  "Bacterial pathogen mass", mortality_pvalues[["mass"]]$p_value)
+pC <- box_panel(p2,  "Metagenome diversity", mortality_pvalues[["diversity"]]$p_value) +
+  theme(plot.margin = unit(c(0.3, 0.7, 0.7, 0), "cm"))   # less space on the right, so panel C ends at the same right edge as E and G
+p_2abc <- pA + pB + pC + plot_layout(nrow = 1)
+print(p_2abc)
+# ---- Figures 2A-C: Plasma DNA bacterial dominance, pathogen mass and Shannon diversity vs mortality (n = 309) ----
+ggsave(
+  file.path(figures_dir, "plasma_dnaseq_mngs_mass_diversity_fig2ABC.svg"),
+  plot = p_2abc, height = 3.6, width = 9.6, units = "in"
+)
+save_source_data(p_2abc, "derivation_plasma_dnaseq_mngs_mass_diversity_fig2ABC")
+save_plot_object(list(A = pA, B = pB, C = pC), "fig2ABC_panels")
+
+# ---- Supp Fig 3A: plasma DNA virome mass (n = 309) ----
+p_vm_dna <- box_panel(p3, "Plasma DNA virome mass", vm_dna_p$p_value, fmt = fmt_pw2)
+ggsave(
+  file.path(figures_dir, "plasma_dnaseq_mngs_virome_mass_suppfig3A.svg"),
+  plot = p_vm_dna, height = 3.6, width = 3.3, units = "in"
+)
+save_source_data(p_vm_dna, "derivation_plasma_dnaseq_mngs_virome_mass_suppfig3A")
+save_plot_object(p_vm_dna, "suppfig3A")
+```
+
+Export data as csv file
+
+```{r}
+inner_join(
+  diversity_b %>%
+    dplyr::select(sample_name, shannon_index),
+  dominance_b %>%
+      dplyr::select(sample_name, dominance_index),
+  by = "sample_name"
+  ) %>%
+  inner_join(
+    bacteria_pathogens_mass %>%
+      dplyr::select(sample_name, microbe_mass),
+    by = "sample_name"
+  ) %>%
+  inner_join(
+    metadata %>%
+      dplyr::select(sample_name, subject_id),
+    by = "sample_name"
+  ) %>%
+  write.csv(
+    file.path(results_dir, "bacteria_sdi_dominance_pathogen_mass.csv"),
+    row.names=FALSE
+  )
+```
+
+## Bacteria pathogen detection (mNGS or blood culture)
+
+What percentage of survival/mortality samples is a bacteria pathogen detected by either mNGS or culture?
+
+Import culture results
+
+```{r}
+# Blood culture organisms are stored in `input/metadata.csv` (column blood_culture_organisms, several organisms
+# separated by "; ", blank = no organism reported); one row per patient and organism here.
+cx_result <- clinical_all %>%
+  dplyr::filter(nzchar(blood_culture_organisms)) %>%
+  dplyr::select(subject_id, blood_culture_organisms) %>%
+  tidyr::separate_rows(blood_culture_organisms, sep = "; ") %>%
+  dplyr::rename(name = blood_culture_organisms) %>%
+  as.data.frame()
+print(head(cx_result))
+```
+
+Merge culture results with sample_name
+
+```{r}
+cx_result <- cx_result %>%
+  inner_join(
+    metadata %>% dplyr::select(subject_id, sample_name),
+    by="subject_id"
+  )
+print(head(cx_result))
+```
+
+Add culture result to bacteria pathogens detected by mNGS.
+
+```{r}
+# Get a list of bacteria detected by either mNGS or culture
+mngs_cx_names <- unique(
+  union(
+    bacteria_pathogens$name,
+    cx_result %>%
+      filter(name != "Non-typhoid salmonellae") %>%
+      filter(!grepl("^Other", name)) %>%
+      pull(name)
+  )
+)
+
+# Identify taxa detected by mNGS, culture, or both
+detected_b <- metadata %>%
+  filter(case_control=="1") %>%
+  dplyr::select(sample_name, death) %>%
+  cross_join(tibble(name = mngs_cx_names)) %>%
+  left_join(
+    bacteria_pathogens %>%
+      transmute(sample_name, name, mngs=1),
+    by = c("sample_name", "name")
+  ) %>%
+  left_join(
+    cx_result %>%
+      transmute(sample_name, name, cx=1),
+    by = c("sample_name", "name")
+  ) %>%
+  mutate(
+    mngs = replace_na(mngs, 0),
+    cx   = replace_na(cx, 0)
+  )
+
+# Calculate percentage detected by mNGS, or culture only
+detected_b_prop <- detected_b %>%
+  group_by(name, death) %>%
+  summarize(
+    prop_mngs    = mean(mngs) * 100,  # detected by mNGS
+    prop_cx_only = mean((cx==1) & (mngs==0)) * 100,  # detected by culture but not mNGS
+    .groups = "drop"
+  ) %>%
+  pivot_longer(
+    c(prop_mngs, prop_cx_only),
+    names_to  = "source",  # need this for stack bar plot later
+    names_prefix = "prop_",  # strip this prefix for cleaner source
+    values_to = "prop_detected"
+  )
+
+# Calculate odds ratio with Fisher test
+fisher_test_b <- detected_b %>%
+  mutate(detected = as.integer((mngs==1) | (cx==1))) %>%
+  fisher_by_taxon()
+
+# Full mortality association table for every taxon tested (not just the plotted ones):
+# 2x2 Fisher exact test (two-sided), cases only; p_adj = BH across all taxa tested.
+write.csv(
+  fisher_test_b %>%
+    left_join(detected_b %>% group_by(name, death) %>% summarize(prop = mean((mngs == 1) | (cx == 1)) * 100, .groups = "drop") %>% pivot_wider(names_from = death, values_from = prop, names_prefix = "pct_detected_death_"), by = "name") %>%
+    dplyr::rename(odds_ratio = or, n_detected_died = n11, n_detected_survived = n10,
+           n_not_detected_died = n01, n_not_detected_survived = n00) %>%
+    arrange(p_value),
+  file.path(results_dir, "plasma_DNAseq_mNGS_cx_bacteria_fisher_mortality.csv"), row.names = FALSE)
+```
+
+Plot prevalence plus odds ratio: Bacteria pathogen
+
+```{r}
+# Top 10 detected bacteria
+top_names <- detected_b_prop %>%
+    group_by(name) %>%
+    summarise(avg_prop = sum(prop_detected)) %>%
+    slice_max(avg_prop, n = 10) %>%
+    pull(name)
+
+plot_data <- detected_b_prop %>%
+  filter(name %in% top_names) %>%
+  mutate(
+    name   = reorder(name, prop_detected),
+    source = factor(source, levels = c("cx_only", "mngs"))
+  ) %>%
+  # no culture-only detections = no segment: a zero-width segment would still draw its black outline as a thin line at the end of the bar
+  filter(!(source == "cx_only" & prop_detected == 0))
+
+# Plot % detected
+p1 <- ggplot(
+  data=plot_data,
+  aes(y=name, fill=death, color=source)) +
+  geom_col(
+    data=. %>% filter(death=="0"),
+    aes(x=-prop_detected),
+    position="stack", width=0.7) +
+  geom_col(
+    data=. %>% filter(death=="1"),
+    aes(x=prop_detected),
+    position="stack", width=0.7) +
+  geom_vline(xintercept=0, color="black") +
+  scale_fill_manual(
+    values=c("1"="orangered", "0"="royalblue"),
+    guide="none"
+  ) +
+  scale_color_manual(
+    values=c("mngs"=NA, "cx_only"="black"),
+    guide="none"
+  ) +
+  scale_x_continuous(
+    limits=c(-25,25),
+    labels = function(x) abs(x)) +
+  labs(x="Percentage of patients (%)",
+       y="Bacteria species",
+       title="Top 10 bacteria pathogen") +
+  theme_bw() +
+  my_theme
+
+# Odds ratio
+p2 <- ggplot(
+  data=fisher_test_b %>%
+    filter(name %in% top_names) %>%
+    mutate(name = factor(name, levels = levels(plot_data$name))),
+  aes(x=or, y=name)
+  ) +
+  geom_vline(xintercept = 1, color = "black") +
+  # taxa whose OR / upper CI limit is infinite (no negative patients, e.g. Enterobacter hormaechei) are drawn as an arrow
+  # from the lower CI bound to the right edge of the axis, without a point; values stay in the source-data csv
+  geom_errorbar(
+    data = ~ dplyr::filter(.x, is.finite(ci_high)),
+    aes(xmin = ci_low, xmax = ci_high),
+    orientation="y",
+    color="black", width = 0.3) +
+  geom_segment(
+    data = ~ dplyr::filter(.x, !is.finite(ci_high)),
+    aes(x = ci_low, xend = 100, y = name, yend = name),
+    color = "black", linewidth = 0.5,
+    arrow = grid::arrow(length = grid::unit(0.08, "inches"), type = "closed")) +
+  geom_point(data = ~ dplyr::filter(.x, is.finite(or)), color="black", size = 1.5) +
+  scale_x_log10(
+    limits=c(0.01,100),
+    breaks=c(0.01, 0.1, 1, 10, 100),
+    labels=c("0.01", "0.1", "1", "10", "100"),
+    expand=c(0,0)) +
+  labs(x="Odds ratio",
+       y="Bacteria species",
+       title="Top 10 bacteria pathogen") +
+  theme_bw() +
+  my_theme
+
+print(p1 + p2 + plot_layout(nrow=1))
+```
+
+Export
+
+```{r}
+p_2E <- combine_prev_or(p1, p2, "Bacterial pathogens", abbr = "bacteria")
+print(p_2E)
+# ---- Figure 2E (mNGS or culture): Plasma DNA bacteria, Fisher exact test / odds ratios ----
+ggsave(
+  file.path(figures_dir, "plasma_dnaseq_mngs_cx_bacteria_or_fig2E.svg"),
+  plot = p_2E, height = 4.03, width = 6.43, units = "in"   # 6.43 x 4.03 in canvas: left (detection rate) box 2.6 x 3.0 in, right (odds ratio) box 2.0 x 3.0 in
+)
+save_source_data(p_2E, "derivation_plasma_dnaseq_mngs_cx_bacteria_or_fig2E")
+save_plot_object(p_2E, "fig2E")
+```
+
+## Viral pathogen detection
+
+What percentage of samples is a virus detected in?
+
+We combine Roseolovirus humanbeta6a and Roseolovirus humanbeta6b with Human betaherpesvirus 6, all Human mastadenovirus A/B/C/D/F into Human mastadenovirus, and all Anelloviridae / torque teno taxa into Anelloviridae.
+
+```{r}
+merge_virus_names_dna <- function(name) {
+  case_when(
+    is_anello(name) ~ "Anelloviridae",
+    name == "Roseolovirus humanbeta6a" ~ "Human betaherpesvirus 6",
+    name == "Roseolovirus humanbeta6b" ~ "Human betaherpesvirus 6",
+    name == "Human mastadenovirus A" ~ "Human mastadenovirus",
+    name == "Human mastadenovirus B" ~ "Human mastadenovirus",
+    name == "Human mastadenovirus C" ~ "Human mastadenovirus",
+    name == "Human mastadenovirus D" ~ "Human mastadenovirus",
+    name == "Human mastadenovirus F" ~ "Human mastadenovirus",
+    .default = name
+  )
+}
+
+temp <- virus_pathogens %>%
+  mutate(name = merge_virus_names_dna(name)) %>%
+  distinct(sample_name, name, .keep_all=TRUE)
+
+# Detected (1) / not detected (0) for every case and virus
+detected_v_long <- metadata %>%
+  filter(case_control=="1") %>%
+  dplyr::select(sample_name, death) %>%
+  cross_join(tibble(name = unique(temp$name))) %>%
+  left_join(
+    temp %>%
+      mutate(detected = 1) %>%
+      dplyr::select(sample_name, name, detected),
+    by = c("sample_name", "name")
+  ) %>%
+  mutate(detected = replace_na(detected, 0))
+
+# Percentage of samples with detected virus pathogens
+detected_v <- detected_v_long %>%
+  group_by(name, death) %>%
+  summarize(prop_detected = mean(detected) * 100, .groups = "drop")
+
+# Calculate odds ratio with Fisher test
+fisher_test_v <- fisher_by_taxon(detected_v_long)
+```
+
+Plot top 7 prevalent viruses (CZID list + Anelloviridae)
+
+```{r}
+# Top 7 most prevalent viruses under the CZID list + Anelloviridae rule
+top_names <- detected_v %>%
+  group_by(name) %>%
+  summarise(avg_prop = mean(prop_detected), .groups = "drop") %>%
+  slice_max(avg_prop, n = 7, with_ties = FALSE) %>%
+  pull(name)
+
+# Plot % detected
+p3 <- ggplot(
+  data=detected_v %>%
+    filter(name %in% top_names) %>%
+    mutate(name=reorder(name,prop_detected)),
+  aes(y=name, fill=death)) +
+  geom_col(data=. %>% filter(death=="0"),
+           aes(x=-prop_detected), width=0.6) +
+  geom_col(data=. %>% filter(death=="1"),
+           aes(x=prop_detected), width=0.6) +
+  geom_vline(xintercept=0, color="black") +
+  scale_fill_manual(
+    values=c("1"="orangered", "0"="royalblue"),
+    guide="none"
+  ) +
+  scale_x_continuous(
+    limits=c(-80,80), expand=c(0,0),  # widened from c(-40,40) so Anelloviridae fits
+    labels = function(x) abs(x)) +
+  labs(x="Percentage of patients (%)",
+       y="Virus species",
+       title="Top viruses") +
+  theme_bw() + my_theme
+
+# Plot OR
+p4 <- ggplot(
+  data=fisher_test_v %>%
+    filter(name %in% top_names) %>%
+    mutate(name = factor(name, levels = levels(p3$data$name))),
+  aes(x=or, y=name)
+  ) +
+  geom_vline(xintercept = 1, color = "black") +
+  geom_errorbar(
+    aes(xmin = ci_low, xmax = ci_high),
+    orientation="y",
+    color="black", width = 0.3) +
+  geom_point(color="black", size = 1.5) +
+  scale_x_log10(breaks=c(0.01, 0.1, 1, 10), labels=c("0.01", "0.1", "1", "10")) +
+  labs(x="Odds ratio",
+       y="Virus species",
+       title="Top viruses") +
+  theme_bw() + my_theme
+
+print(
+  p3 + p4 + plot_layout(nrow=1)
+)
+```
+
+Export
+
+```{r}
+p_2F <- combine_prev_or(p3, p4, "Plasma DNA virome", abbr = "virus", title_down = TRUE)
+print(p_2F)
+# ---- Figure 2F: Plasma DNA viruses, Fisher exact test / odds ratios ----
+ggsave(
+  file.path(figures_dir, "plasma_dnaseq_mngs_virus_or_fig2F.svg"),
+  # 6.43 x 4.03 in canvas (same as Fig 2E) with the same boxes: detection rate box 2.6 x 3.0 in, odds ratio box 2.0 x 3.0 in.
+  # 0.05 in of blank space at the left makes up the difference to 6.43 in (only in this exported file;
+  # the plot object used for the complete Fig 2 is unchanged)
+  plot = (plot_spacer() | patchwork::wrap_elements(full = p_2F)) +
+    plot_layout(widths = unit(c(0.05, 1), c("in", "null"))),
+  height = 4.03, width = 6.43, units = "in"
+)
+save_source_data(p_2F, "derivation_plasma_dnaseq_mngs_virus_or_fig2F")
+save_plot_object(p_2F, "fig2F")
+
+# Full mortality association table for every virus tested (not just the plotted ones):
+# 2x2 Fisher exact test (two-sided), cases only; BH-adjusted p across all viruses tested.
+write.csv(
+  fisher_test_v %>%
+    left_join(
+      detected_v %>% pivot_wider(names_from = death, values_from = prop_detected, names_prefix = "pct_detected_death_"),
+      by = "name") %>%
+    dplyr::rename(odds_ratio = or, n_detected_died = n11, n_detected_survived = n10,
+           n_not_detected_died = n01, n_not_detected_survived = n00) %>%
+    arrange(p_value),
+  file.path(results_dir, "plasma_DNAseq_mNGS_virus_fisher_mortality.csv"), row.names = FALSE)
+
+```
+
+# Dimension reduction
+
+Perform dimension reduction with PCoA using Bray-Curtis dissimilarity
+
+```{r}
+# Extract the sample names of cases
+case_samples <- metadata %>%
+  filter(case_control=="1") %>%
+  pull(sample_name)
+
+# Total microbiome
+temp <- microbe_reports_2 %>%
+  filter(sample_name %in% case_samples) %>%
+  filter(category %in% c("bacteria")) %>%
+  filter(p_adj<0.05) %>%
+  dplyr::select(sample_name, name, nt_rpm) %>%
+  pivot_wider(names_from=name, values_from=nt_rpm, values_fill=0, id_cols=sample_name)
+
+# Bray-Curtis distance
+bray_dist <- temp %>%
+  dplyr::select(-sample_name) %>%
+  vegan::vegdist(method="bray")
+
+# PCoA
+pcoa_result <- vegan::wcmdscale(bray_dist, eig = TRUE)
+
+# Calculate % of variance explained by coordinates 1 and 2
+eig <- pcoa_result$eig
+var_explained <- eig[eig > 0] / sum(eig[eig > 0]) * 100
+
+# Extract first and second coordinates
+pcoa_df <- temp %>%
+  dplyr::select(sample_name) %>%
+  mutate(
+    pcoa1 = pcoa_result$points[,1],
+    pcoa2 = pcoa_result$points[,2]
+  ) %>%
+  left_join(metadata, by="sample_name")
+
+# Calculate centroid by mortality
+centroids <- pcoa_df %>%
+  group_by(death) %>%
+  summarise(centroid_x=mean(pcoa1), centroid_y=mean(pcoa2)) %>%
+  ungroup()
+pcoa_df <- pcoa_df %>%
+  left_join(
+    centroids %>%
+    dplyr::select(death, centroid_x, centroid_y),
+    by="death")
+
+# Keep only the columns used by the plot, the PERMANOVA and the sample list
+# (drops the sequencing-job and collection columns carried in `metadata`)
+pcoa_df <- pcoa_df %>%
+  dplyr::select(sample_name, subject_id, pcoa1, pcoa2, case_control, death,
+                age, sex, malnut_mod_sev, centroid_x, centroid_y)
+
+
+# Plot
+p7 <- ggplot(pcoa_df, aes(pcoa1, pcoa2, color=death)) +
+  geom_point(size=1) +
+  geom_segment(aes(xend=centroid_x, yend=centroid_y), alpha = 0.5) +
+  stat_ellipse(geom = "polygon", type="t", linewidth=0.5, alpha=0.1, fill=NA) +
+  geom_point(aes(x = centroid_x, y = centroid_y, fill=death), size = 3, shape=21, color="black") +
+  scale_color_manual(
+    values=c("1"="orangered", "0"="royalblue"),
+    guide="none"
+  ) +
+  scale_fill_manual(
+    values=c("1"="orangered", "0"="royalblue"),
+    guide="none"
+  ) +
+  labs(
+    x=sprintf("PCoA 1 (%.1f%%)", var_explained[1]),
+    y=sprintf("PCoA 2 (%.1f%%)", var_explained[2]),
+    title="Bray-Curtis distance") +
+  theme_classic() + my_theme + theme(aspect.ratio=1)
+
+print(p7)
+```
+
+PERMANOVA test
+
+```{r}
+set.seed(1)
+bray_dist_adonis <- vegan::adonis2(
+  bray_dist ~ death + age + sex + malnut_mod_sev,
+  data=pcoa_df,
+  by="margin",
+  permutations = 5000
+)
+print(bray_dist_adonis)
+
+# Export the p-values: Wilcoxon tests (mass, diversity, dominance) and the PERMANOVA table
+write.csv(
+  dplyr::bind_rows(mortality_pvalues),
+  file.path(results_dir, "plasma_DNAseq_mNGS_bacteria_mortality_wilcoxon_pvalues.csv"),
+  row.names = FALSE
+)
+permanova_tab <- data.frame(term = rownames(bray_dist_adonis), as.data.frame(bray_dist_adonis), row.names = NULL)
+names(permanova_tab)[names(permanova_tab) == "Pr..F."] <- "p_value"
+permanova_tab$analysis <- "Bray-Curtis PERMANOVA (adonis2, by = margin, 5000 permutations)"
+write.csv(
+  permanova_tab,
+  file.path(results_dir, "plasma_DNAseq_mNGS_bray_curtis_permanova_pvalues.csv"),
+  row.names = FALSE
+)
+```
+
+Export plot
+
+```{r}
+# Fig 2D: all text 12 pt, PERMANOVA P value inside the plot (bottom right)
+p7_fig <- p7 +
+  labs(title = "Bray-Curtis distance") +
+  # PERMANOVA P value at the bottom right, ending at the end of the x axis
+  annotation_custom(grid::textGrob(fmt_pw(bray_dist_adonis["death", "Pr(>F)"]),
+                                   x = grid::unit(1, "npc"), y = grid::unit(0.03, "npc"), hjust = 1,
+                                   gp = grid::gpar(fontsize = FIG_TEXT_PT, fontfamily = "Arial")),
+                    xmin = -Inf, xmax = Inf, ymin = -Inf, ymax = Inf) +
+  coord_cartesian(clip = "off") +
+  scale_color_manual(values = c("0" = "royalblue", "1" = "orangered"),
+                     labels = c("0" = "Survival", "1" = "Mortality"), name = NULL) +
+  theme(aspect.ratio = 0.935,   # plot box about 7% wider than tall
+        legend.position = "right",   # Survival / Mortality legend to the right of the plot
+        legend.key.size = unit(0.26, "in"),   # legend key size (a larger key makes the plot box smaller)
+        legend.spacing.y = unit(0.08, "in"),
+        legend.box.margin = margin(0, 0, 0, -4),
+        # all text FIG_TEXT_PT (axis titles, tick labels, legend, title)
+        legend.text = element_text(size = FIG_TEXT_PT, family = "Arial"),
+        plot.title = element_text(size = FIG_TEXT_PT),
+        axis.text = element_text(size = FIG_TEXT_PT, color = "black"),
+        axis.text.x = element_text(size = FIG_TEXT_PT, color = "black"),
+        axis.title = element_text(size = FIG_TEXT_PT),
+        plot.margin = unit(c(0.1, 0.6, 0.1, 0.1), "cm"))   # tight margins, but 0.6 cm on the right so the last x tick label (0.6) is not cut off
+print(p7_fig)
+# ---- Figure 2D: Bray-Curtis PCoA and PERMANOVA, plasma DNA bacteria ----
+ggsave(
+  file.path(figures_dir, "plasma_dnaseq_mngs_pcoa_fig2D.svg"),
+  plot = p7_fig, height = 4.03, width = 5.2, units = "in"   # 4.03 in high like Fig 2E-2G
+)
+save_source_data(p7_fig, "derivation_plasma_dnaseq_mngs_pcoa_fig2D")
+save_plot_object(p7_fig, "fig2D")
+```
+
+Export the list of samples used in the Bray-Curtis PCoA plot (subject ID and sample file name)
+
+```{r}
+bray_curtis_samples <- pcoa_df %>%
+  dplyr::select(subject_id, sample_name) %>%
+  arrange(subject_id, sample_name)
+print(dim(bray_curtis_samples))
+write.csv(
+  bray_curtis_samples,
+  file.path(results_dir, "plasma_DNAseq_mNGS_bray_curtis_samples.csv"),
+  row.names=FALSE
+)
+```
+
+# Whole-blood RNA-seq virome (derivation cohort)
+
+This section analyses the whole-blood RNA-seq mNGS data: viruses vs mortality (Fig 2G), RNA virome mass, and the pathogen calls per patient. It starts from a clean environment: only the objects from the setup chunks above are kept.
+
+```{r}
+rm(list = setdiff(ls(), c(setup_objects, "setup_objects")))
+```
+
+## Import data
+
+```{r}
+overviews <- read.csv(
+  file.path(derivation_dir, "whole_blood_sample_derivation.csv"),
+  stringsAsFactors = FALSE
+)
+# `taxon_report_available` marks the samples that have a CZID taxon report (the others were dropped from the
+# background correction); it is removed here so that it does not appear in any output.
+taxon_report_samples <- if ("taxon_report_available" %in% names(overviews))
+  overviews$sample_name[overviews$taxon_report_available == "yes"] else NULL
+overviews <- overviews %>% dplyr::select(-any_of("taxon_report_available"))
+print(dim(overviews))
+```
+
+Import metadata
+
+```{r}
+metadata <- read.csv(
+  file.path(data_dir, "metadata.csv"),
+  stringsAsFactors=FALSE
+)
+
+# Convert subject_id to characters
+metadata <- metadata %>%
+  mutate(across(c(record_id, subject_id, steroids, case_control), as.character))
+```
+
+Clean up metadata
+
+```{r}
+# Only keep relevant columns and case patients
+metadata <- metadata %>%
+  mutate(
+    age=age_calc,  # age in months, with decimals (not rounded)
+    death=ifelse(mort_inhosp=="Died","1","0")) %>%
+  dplyr::select(
+    record_id, subject_id, sex, age, malnut_mod_sev,
+    case_control, steroids, death
+  )
+```
+
+## Sample preprocessing
+
+```{r}
+overviews <- overviews %>%
+  mutate(water_control=if_else(
+    grepl("water", sample_name, ignore.case=TRUE),
+    "Yes", "No"
+  ))
+```
+
+Extract subject_id from the CZID overviews
+
+```{r}
+overviews <- overviews %>%
+  mutate(
+    subject_id = str_split_i(sample_name, "_", 3)
+  ) %>%
+  mutate(
+    subject_id=gsub("-.*", "", subject_id)
+  )
+```
+
+Any duplicated subject_id?
+
+```{r}
+overviews %>%
+  filter(duplicated(subject_id)) %>%
+  pull(subject_id) %>%
+  print()
+```
+
+```{r}
+stopifnot(all(grepl("Seq154", overviews$sample_name)))  # batch 1 (derivation) samples only
+```
+
+Add PSFI metadata to CZID overviews
+
+```{r}
+overviews <- overviews %>%
+  left_join(
+    metadata %>%
+      dplyr::select(subject_id, age, sex, malnut_mod_sev, case_control, death),
+    by="subject_id")
+```
+
+## Samples with taxon reports
+
+Only keep samples that have a CZID taxon report
+
+```{r}
+stopifnot(!is.null(taxon_report_samples))
+overviews <- overviews %>%
+  filter(sample_name %in% taxon_report_samples)
+```
+
+Count number of patients in each group
+
+```{r}
+overviews %>%
+  filter(case_control=="1") %>%
+  group_by(death) %>%
+  summarize(n()) %>%
+  print()
+```
+
+## Background-corrected table
+
+Whole-blood RNA-seq detections of the derivation (batch 1) samples after negative binomial background correction with the
+water controls (made from the CZID taxon reports).
+
+```{r}
+microbe_reports_nbm <- read.csv(nbm_rna_file, stringsAsFactors = FALSE) %>%
+  filter(sample_name %in% overviews$sample_name)
+print(dim(microbe_reports_nbm))
+```
+
+## Cohort restriction
+
+The background correction was done on all samples with the water controls. For the mortality analyses the
+patients are then restricted to the derivation cohort from the `analysis_cohort` column of `input/metadata.csv`.
+
+```{r}
+# derivation cohort, with sepsis cases further restricted to the cohort list
+overviews <- overviews %>%
+  filter(water_control == "Yes" |
+           (subject_id %in% derivation_ids &
+              (is.na(case_control) | case_control != "1" | subject_id %in% cohort_subjects)))
+microbe_reports_nbm <- microbe_reports_nbm %>%
+  filter(sample_name %in% overviews$sample_name)
+overviews %>%
+  filter(case_control == "1") %>%
+  group_by(death) %>%
+  summarize(n = n()) %>%
+  print()
+```
+
+## Virus calls
+
+A viral hit is reported if the taxon is on the CZID virus list or is Anelloviridae (rule defined in the virus reporting rules chunk at the top), with p_adj < 0.05, nt_rpm > 0.1 and nr_rpm > 0, in sepsis cases only (healthy and water controls are not called).
+
+```{r}
+virus_pathogens <- microbe_reports_nbm %>%
+  filter(sample_name %in% overviews$sample_name[overviews$case_control == "1"]) %>%  # cases only
+  filter(category=="viruses") %>%
+  filter(is_reportable_virus(name, tax_id, czid_list)) %>%  # CZID virus list OR Anelloviridae
+  filter((p_adj<0.05) & (nt_rpm>0.1) & (nr_rpm>0))
+```
+
+Viral prevalence correlation with mortality. We combine Roseolovirus humanbeta6a and Roseolovirus humanbeta6b with Human betaherpesvirus 6, Enterovirus A and B into Enterovirus A/B, Human immunodeficiency virus into Human immunodeficiency virus 1, and all Anelloviridae / torque teno taxa into Anelloviridae.
+
+```{r}
+merge_virus_names_rna <- function(name) {
+  case_when(
+    is_anello(name) ~ "Anelloviridae",
+    name == "Roseolovirus humanbeta6a" ~ "Human betaherpesvirus 6",
+    name == "Roseolovirus humanbeta6b" ~ "Human betaherpesvirus 6",
+    name == "Enterovirus A" ~ "Enterovirus A/B",
+    name == "Enterovirus B" ~ "Enterovirus A/B",
+    name == "Human immunodeficiency virus" ~ "Human immunodeficiency virus 1",
+    .default = name
+  )
+}
+
+temp <- virus_pathogens %>%
+  mutate(name = merge_virus_names_rna(name)) %>%
+  distinct(sample_name, name, .keep_all=TRUE)
+
+# Detected (1) / not detected (0) for every case and virus
+detected_v_long <- overviews %>%
+  filter(case_control=="1") %>%
+  dplyr::select(sample_name, death) %>%
+  cross_join(tibble(name = unique(temp$name))) %>%
+  left_join(
+    temp %>%
+      mutate(detected = 1) %>%
+      dplyr::select(sample_name, name, detected),
+    by = c("sample_name", "name")
+  ) %>%
+  mutate(detected = replace_na(detected, 0))
+
+# Percentage of samples with detected virus pathogens
+detected_v <- detected_v_long %>%
+  group_by(name, death) %>%
+  summarize(prop_detected = mean(detected) * 100, .groups = "drop")
+
+# Calculate odds ratio with Fisher test
+fisher_test_v <- fisher_by_taxon(detected_v_long)
+```
+
+Plot top 7 prevalent viruses (CZID list + Anelloviridae)
+
+```{r}
+# Top 7 most prevalent viruses under the CZID list + Anelloviridae rule
+top_names <- detected_v %>%
+  group_by(name) %>%
+  summarise(avg_prop = mean(prop_detected), .groups = "drop") %>%
+  slice_max(avg_prop, n = 7, with_ties = FALSE) %>%
+  pull(name)
+
+# Plot % detected
+p1 <- ggplot(
+  data=detected_v %>%
+    filter(name %in% top_names) %>%
+    mutate(name=reorder(name,prop_detected)),
+  aes(y=name, fill=death)) +
+  geom_col(data=. %>% filter(death=="0"),
+           aes(x=-prop_detected), width=0.6) +
+  geom_col(data=. %>% filter(death=="1"),
+           aes(x=prop_detected), width=0.6) +
+  geom_vline(xintercept=0, color="black") +
+  scale_fill_manual(
+    values=c("1"="orangered", "0"="royalblue"),
+    guide="none"
+  ) +
+  scale_x_continuous(
+    limits=c(-60,60), expand=c(0,0),  # widened from c(-10,10) so Anelloviridae fits
+    labels = function(x) abs(x)) +
+  labs(x="Prevalence (%)",
+       y="Virus species",
+       title="Top viruses in\nwhole blood RNA-seq") +
+  theme_bw() + my_theme
+
+# Plot OR
+p2 <- ggplot(
+  data=fisher_test_v %>%
+    filter(name %in% top_names) %>%
+    mutate(name = factor(name, levels = levels(p1$data$name))) %>%
+    # HIV-1 has a very wide 95% CI whose upper limit (about 115) is beyond the axis: it is drawn as a point (OR) with an
+    # arrow running from the lower CI bound towards the right edge of the axis (OR > 10, upper limit off the scale).
+    # All values (OR, CI, P, BH-adjusted P) stay in the source-data csv; ci_beyond_axis marks the arrow rows.
+    mutate(ci_beyond_axis = !is.finite(ci_high) | ci_high >= 100),
+  aes(x=or, y=name)
+  ) +
+  geom_vline(xintercept = 1, color = "black") +
+  geom_errorbar(
+    data = ~ dplyr::filter(.x, !ci_beyond_axis),
+    aes(xmin = ci_low, xmax = ci_high),
+    orientation="y",
+    color="black", width = 0.3, na.rm = TRUE) +
+  geom_segment(
+    data = ~ dplyr::filter(.x, ci_beyond_axis),
+    aes(x = ci_low, xend = 100, y = name, yend = name),
+    color = "black", linewidth = 0.5,
+    arrow = grid::arrow(length = grid::unit(0.08, "inches"), type = "closed"), na.rm = TRUE) +
+  geom_point(data = ~ dplyr::filter(.x, is.finite(or)), color="black", size = 1.5, na.rm = TRUE) +
+  # keep an empty row for the virus that is not drawn, so the rows stay level with the bars on the left
+  scale_y_discrete(drop = FALSE) +
+  scale_x_log10(
+    limits=c(0.005, 100),  # widened from c(0.005, 10) so HIV-1 (OR about 10) fits; its CI continues past 100 (arrow)
+    breaks=c(0.01, 0.1, 1, 10, 100),
+    labels=c("0.01", "0.1", "1", "10", "100"),  # plain numbers, not scientific notation
+    expand=c(0,0)) +
+  labs(x="Odds ratio",
+       y="Virus species",
+       title="Top viruses in\nwhole blood RNA-seq") +
+  theme_bw() + my_theme
+
+print(
+  p1 + p2 + plot_layout(nrow=1)
+)
+```
+
+Export the plot
+
+```{r}
+p_2G <- combine_prev_or(p1, p2, "Blood RNA virome", abbr = "virus", title_down = TRUE)
+print(p_2G)
+# ---- Figure 2G: Whole-blood RNA viruses, Fisher exact test / odds ratios ----
+ggsave(
+  file.path(figures_dir, "wholeblood_rnaseq_mngs_virus_or_fig2G.svg"),
+  # 6.43 x 4.03 in canvas (same as Fig 2E) with the same boxes: detection rate box 2.6 x 3.0 in, odds ratio box 2.0 x 3.0 in.
+  # The virus names of 2G are shorter, so 0.22 in of blank space is added at the left to reach the 6.43 in canvas
+  # (only in this exported file; the plot object used for the complete Fig 2 is unchanged)
+  plot = (plot_spacer() | patchwork::wrap_elements(full = p_2G)) +
+    plot_layout(widths = unit(c(0.22, 1), c("in", "null"))),
+  height = 4.03, width = 6.43, units = "in"
+)
+save_source_data(p_2G, "derivation_wholeblood_rnaseq_mngs_virus_or_fig2G")
+save_plot_object(p_2G, "fig2G")
+
+# Full mortality association table for every virus tested (not just the plotted ones):
+# 2x2 Fisher exact test (two-sided), cases only; BH-adjusted p across all viruses tested.
+write.csv(
+  fisher_test_v %>%
+    left_join(
+      detected_v %>% pivot_wider(names_from = death, values_from = prop_detected, names_prefix = "pct_detected_death_"),
+      by = "name") %>%
+    dplyr::rename(odds_ratio = or, n_detected_died = n11, n_detected_survived = n10,
+           n_not_detected_died = n01, n_not_detected_survived = n00) %>%
+    arrange(p_value),
+  file.path(results_dir, "wholeblood_RNAseq_mNGS_virus_fisher_mortality.csv"), row.names = FALSE)
+
+```
+
+### RNA virome mass
+
+Whole-blood RNA virome mass in cases, using the same rule and cutoffs as the DNA
+virome mass above: viruses on the CZID virus list plus Anelloviridae
+(`is_reportable_virus()`), p_adj < 0.05, nt_rpm > 0.1 and nr_rpm > 0, mass = sum of nt_count x 25 pg (RNA ERCC) / total ERCC reads.
+
+```{r}
+virome_mass_rna <- microbe_reports_nbm %>%
+  filter(category == "viruses", is_reportable_virus(name, tax_id, czid_list)) %>%
+  filter((p_adj < 0.05) & (nt_rpm > 0.1) & (nr_rpm > 0)) %>%
+  group_by(sample_name) %>%
+  summarize(sum_microbe_reads = sum(nt_count), .groups = "drop") %>%
+  right_join(
+    overviews %>% dplyr::select(sample_name, case_control, death, total_ercc_reads),
+    by = "sample_name") %>%
+  filter(case_control == "1") %>%
+  replace_na(list(sum_microbe_reads = 0)) %>%
+  mutate(microbe_mass = sum_microbe_reads * ercc_pg_rna / total_ercc_reads)
+
+p_vm_rna <- ggplot(
+  data = virome_mass_rna %>%
+    mutate(microbe_mass = if_else(microbe_mass == 0, 1e-7, microbe_mass)),
+  aes(x = death, y = microbe_mass, color = death)) +
+  geom_boxplot(outlier.shape = NA, linewidth = BOX_LINEWIDTH, fatten = 1, staplewidth = 0.4, width = 0.5) +
+  ggbeeswarm::geom_quasirandom(size = 0.8) +
+  scale_y_log10() +
+  scale_color_manual(
+    values = c("1" = "orangered", "0" = "royalblue"),
+    guide = "none"
+  ) +
+  labs(y = "Mass (pg)",
+       title = "Mass of the RNA virome") +
+  theme_classic() +
+  my_theme
+print(p_vm_rna)
+
+# P value
+print(wilcox.test(microbe_mass ~ death, data = virome_mass_rna))
+w_rna <- wilcox.test(microbe_mass ~ death, data = virome_mass_rna)
+vm_rna_p <- data.frame(analysis = "RNA virome mass (whole blood)", variable = "microbe_mass",
+                       test = "Wilcoxon rank-sum", statistic_W = unname(w_rna$statistic),
+                       p_value = w_rna$p.value)
+print(vm_rna_p)
+write.csv(vm_rna_p, file.path(results_dir, "virome_mass_wilcoxon_pvalue_rna.csv"), row.names = FALSE)
+
+# Combined derivation-cohort figure: top viruses (% detected, odds ratio) + RNA virome mass with Wilcoxon p
+p_vm_rna_w <- p_vm_rna +
+  labs(x = paste0("death\nWilcoxon ", fmt_pw(w_rna$p.value)))
+fig_deriv <- p1 + p2 + p_vm_rna_w + plot_layout(widths = c(1, 0.6, 0.6))
+print(fig_deriv)
+# ---- Whole-blood RNA virome summary panel ----
+ggsave(file.path(figures_dir, "wholeblood_rnaseq_virome_derivation.svg"), fig_deriv,
+       height = 3.8, width = 12, units = "in")
+ggsave(file.path(figures_dir, "wholeblood_rnaseq_virome_derivation.png"), fig_deriv,
+       height = 3.8, width = 12, units = "in", dpi = 600)
+save_source_data(fig_deriv, "wholeblood_rnaseq_virome_derivation")
+```
+
+Export the RNA virome mass figure and data
+
+```{r}
+# ---- Whole-blood RNA virome mass vs mortality (reported in text) ----
+p_vm_rna_fig <- box_panel(p_vm_rna, "Whole blood RNA virome mass", w_rna$p.value, fmt = fmt_pw2)
+ggsave(
+  file.path(figures_dir, "wholeblood_rnaseq_mngs_virome_mass_suppfig3B.svg"),
+  plot = p_vm_rna_fig, height = 3.6, width = 3.3, units = "in"
+)
+save_source_data(p_vm_rna_fig, "derivation_wholeblood_rnaseq_mngs_virome_mass_suppfig3B")
+save_plot_object(p_vm_rna_fig, "suppfig3B")
+write.csv(
+  virome_mass_rna,
+  file.path(results_dir, "wholeblood_RNAseq_virome_mass.csv"),
+  row.names = FALSE
+)
+```
+
+## Pathogen calls per patient (batch 1)
+
+One row per batch 1 patient. `plasma_bac` and `plasma_vir` are the
+pathogens called in plasma DNA-seq (from the plasma DNA-seq section) and `pax_vir`
+the viruses called in whole blood (PAXgene) RNA-seq. Multiple pathogens are
+separated by "; ". "none" = sequenced but no pathogen called; `NA` = the
+patient has no sample in that assay.
+
+The plasma pathogen files are written by the plasma DNA-seq section of this script, above.
+
+```{r}
+# plasma files are written by the plasma DNA-seq section above to the same output/results/ folder
+plasma_dir <- results_dir
+plasma_files <- c(
+  plasma_bac = "plasma_DNAseq_mNGS_bacteria_pathogens.csv",
+  plasma_vir = "plasma_DNAseq_mNGS_virus_pathogens.csv"
+)
+stopifnot(all(file.exists(file.path(plasma_dir, plasma_files))))
+
+# Patients with host RNA-seq (batch 1 metadata) ...
+patients <- data.frame(
+  patient_id = counts_sample_ids(file.path(derivation_dir, "processed_counts_derivation.csv")),
+  stringsAsFactors = FALSE
+) %>%
+  filter(patient_id %in% cohort_subjects)  # batch 1 RNA cases
+
+# ... plus patients that have plasma DNA-seq data but no host RNA-seq
+# (present in the plasma mNGS summary table). Their whole blood RNA-seq column
+# is filled if they have a whole blood RNA sample, otherwise NA.
+plasma_analyzed <- read.csv(
+  file.path(plasma_dir, "bacteria_sdi_dominance_pathogen_mass.csv"),
+  colClasses = c(subject_id = "character")
+) %>%
+  distinct(patient_id = subject_id)
+
+plasma_only_patients <- plasma_analyzed %>%
+  filter(!patient_id %in% patients$patient_id)
+print(nrow(plasma_only_patients))
+
+patients <- bind_rows(patients, plasma_only_patients)
+
+plasma_meta <- read_plasma_metadata(
+  file.path(derivation_dir,  "plasma_sample_derivation.csv")
+) %>%
+  dplyr::select(sample_name, subject_id) %>%
+  # A patient counts as having a plasma sample only if it was analyzed
+  # (present in the plasma mNGS summary table); others are NA
+  filter(subject_id %in% plasma_analyzed$patient_id)
+
+# Collapse the called pathogens of each patient into one string
+collapse_calls <- function(calls, sample_map, patients, col) {
+  per_patient <- calls %>%
+    inner_join(sample_map, by = "sample_name") %>%
+    group_by(patient_id = subject_id) %>%
+    summarize(!!col := paste(sort(unique(name)), collapse = "; "), .groups = "drop")
+  patients %>%
+    left_join(per_patient, by = "patient_id") %>%
+    mutate(
+      !!col := case_when(
+        !patient_id %in% sample_map$subject_id ~ NA_character_,
+        is.na(.data[[col]]) ~ "none",
+        .default = .data[[col]]
+      )
+    )
+}
+
+pathogen_calls <- patients
+for (col in names(plasma_files)) {
+  calls <- read.csv(file.path(plasma_dir, plasma_files[[col]])) %>%
+    dplyr::select(sample_name, name)
+  pathogen_calls <- pathogen_calls %>%
+    left_join(
+      collapse_calls(calls, plasma_meta, patients, col),
+      by = "patient_id")
+}
+
+# Whole blood RNA-seq viruses
+wb_map <- overviews %>% dplyr::select(sample_name, subject_id)
+pathogen_calls <- pathogen_calls %>%
+  left_join(
+    collapse_calls(
+      virus_pathogens %>% dplyr::select(sample_name, name),
+      wb_map, patients, "pax_vir"),
+    by = "patient_id")
+
+print(dim(pathogen_calls))
+print(head(pathogen_calls))
+write.csv(
+  pathogen_calls,
+  file.path(results_dir, "pathogen_calls_per_patient_derivation.csv"),
+  row.names = FALSE
+)
+```

@@ -1,0 +1,226 @@
+---
+title: "Protein analysis"
+output: html_document
+---
+
+Plasma protein concentrations in the derivation cohort and in-hospital mortality. Ten plasma proteins are tested with linear models adjusted for age, sex and malnutrition, with Benjamini-Hochberg correction across the 10 proteins. The script writes `output/results/protein_mortality_lm_pvalues.csv` and the Figure 1C panels (with their source data and plot objects).
+
+# Load packages
+
+```{r}
+library(tidyverse)
+library(patchwork)
+
+which_script <- "protein_analysis.Rmd"
+source("cohort_setup.R")  # defines the paths (data_dir, results_dir, figures_dir), cohort_subjects and the figure settings (FIG_TEXT_PT, BOX_LINEWIDTH, save_plot_object)
+```
+
+Helper to export the data behind each figure panel (source data). Writes one CSV
+per panel to `output/results/source_data/`.
+
+```{r}
+save_source_data <- function(p, name, out_dir = NULL) {
+  if (is.null(out_dir)) {
+    out_dir <- file.path(results_dir, "source_data")  # inside output/results/
+  }
+  dir.create(out_dir, recursive = TRUE, showWarnings = FALSE)
+  # patchwork
+  panels <- c(p$patches$plots, list(p))
+  for (i in seq_along(panels)) {
+    pl <- panels[[i]]
+    # one csv per panel
+    dfs <- list(pl$data)
+    if (!(is.data.frame(dfs[[1]]) && nrow(dfs[[1]]) > 0)) {
+      dfs <- lapply(pl$layers, function(l) l$data)
+    }
+    dfs <- dfs[vapply(dfs, function(d) is.data.frame(d) && nrow(d) > 0, logical(1))]
+    dfs <- dfs[!duplicated(dfs)]
+    for (k in seq_along(dfs)) {
+      d <- as.data.frame(dfs[[k]])
+      d[] <- lapply(d, function(x) {
+        if (is.list(x)) vapply(x, function(v) paste(v, collapse = " "), "") else x
+      })
+      if (is.character(attr(d, "row.names"))) d <- cbind(row_id = rownames(d), d)
+      fn <- sprintf("%s_panel%d%s.csv", name, i, if (k > 1) paste0("_", k) else "")
+      write.csv(d, file.path(out_dir, fn), row.names = FALSE)
+    }
+  }
+  invisible(NULL)
+}
+```
+
+# Import data
+
+```{r}
+# Clinical data (metadata.csv, with plasma_batch and malnut_mod_sev) and the raw plasma protein concentrations of the
+# derivation patients (plasma_biomarkers_derivation.csv).
+metadata <- read.csv(
+  file.path(data_dir, "metadata.csv")
+)
+biomarkers <- read.csv(
+  file.path(data_dir, "plasma_biomarkers_derivation.csv"),
+  colClasses = c(subject_id = "character")
+)
+```
+
+Clean up the metadata file
+
+```{r}
+# Age in months, with decimals
+metadata <- metadata %>%
+  mutate(age=age_calc)
+
+# Binarize the mortality outcome
+metadata$death <- factor(ifelse(
+  metadata$mort_inhosp=="Died", "1", "0"
+), levels=c("0","1"))
+
+# Convert record_id and subject_id to strings
+metadata <- metadata %>%
+  mutate(across(c(record_id, subject_id), as.character))
+
+# Remove the age_calc and mort_inhosp columns (replaced by age and death)
+metadata <- metadata %>%
+  dplyr::select(-c(age_calc, mort_inhosp))
+
+# Add the protein concentrations by subject_id (patients without a protein record get NA)
+stopifnot(!anyDuplicated(biomarkers$subject_id))
+metadata <- metadata %>%
+  left_join(biomarkers, by = "subject_id")
+```
+
+Keep the derivation cases (cohort list) that have plasma protein data (plasma_batch = 1): 323 of 325
+
+```{r}
+metadata <- metadata %>%
+  filter((plasma_batch==1) & (case_control=="1") & (subject_id %in% cohort_subjects))
+stopifnot(nrow(metadata) == 323)   # 323 of the 325 derivation cases have plasma protein data
+```
+
+Log-transform the protein concentrations and z-score them within the patients analyzed here.
+
+```{r}
+raw_proteins <- c("il6","il8","ang2","tnfr1","proc","il10","il1ra","icam1","trem1","rage")
+for (p in raw_proteins) {
+  metadata[[paste0("log_", p, "_z")]] <- as.numeric(scale(log(metadata[[p]])))  # missing values stay missing
+}
+```
+
+```{r}
+print(table(metadata$death))
+```
+
+# Mortality vs survival
+
+Linear model, adjusted for age, sex and malnutrition.
+
+```{r}
+my_proteins <- c(
+  "log_il6_z","log_il8_z","log_ang2_z","log_tnfr1_z","log_proc_z",
+  "log_il10_z","log_il1ra_z","log_icam1_z","log_trem1_z","log_rage_z"
+)
+
+de_res <- data.frame(
+  protein=my_proteins,
+  slope=NA,
+  P.Val=NA
+)
+
+for (i in 1:nrow(de_res)) {
+  temp <- metadata %>%
+    mutate(protein=metadata[[de_res[i,"protein"]]]) %>%
+    dplyr::select(protein, death, age, sex, malnut_mod_sev) %>%
+    filter(!is.na(protein)) # remove missing samples
+
+  my_model <- summary(lm(
+    protein ~ death + age + sex + malnut_mod_sev,
+    data=temp
+  ))
+  de_res[i,"slope"] <- my_model$coefficients["death1",1]
+  de_res[i,"P.Val"] <- my_model$coefficients["death1",4]
+}
+
+de_res <- de_res %>%
+  mutate(adj.PVal=p.adjust(P.Val, method="fdr"))
+write.csv(de_res, file.path(results_dir, "protein_mortality_lm_pvalues.csv"), row.names = FALSE)
+```
+
+Reformat the data into long. Missing protein values stay missing and are dropped for each protein.
+
+```{r}
+temp <- metadata %>%
+  dplyr::select(death, all_of(my_proteins)) %>%
+  pivot_longer(!death, names_to="protein", values_to="log_z")
+
+# Adjusted P-value label for each protein (BH across the 10 proteins), drawn at the bottom of its panel
+fmt_p <- function(p) {
+  ifelse(p < 0.001, "P[adj]~'< 0.001'",
+         sprintf("P[adj]~'= %.3f'", p))
+}
+padj_label <- setNames(fmt_p(de_res$adj.PVal), de_res$protein)
+
+# Display names used as panel titles (as in the manuscript figure)
+protein_titles <- c(
+  log_il6_z="IL6", log_il8_z="IL8", log_ang2_z="Angiopoietin-2", log_tnfr1_z="TNFR1",
+  log_proc_z="Protein C", log_il10_z="IL10", log_il1ra_z="IL1RA", log_icam1_z="ICAM1",
+  log_trem1_z="sTREM1", log_rage_z="RAGE"
+)
+
+p_list <- list()
+for (i in my_proteins) {
+  p_list[[i]] <- ggplot(
+    data=temp %>% filter(protein == i),
+    aes(x=death, y=log_z, color=death)) +
+    geom_boxplot(outlier.shape=NA, linewidth = BOX_LINEWIDTH, fatten = 1) +
+    ggbeeswarm::geom_quasirandom(size=0.4) +
+    labs(title=protein_titles[[i]], x=NULL, y=NULL) +
+    annotate("text", x=1.5, y=-5.6, label=padj_label[[i]], parse=TRUE,
+             size=FIG_TEXT_PT/ggplot2::.pt, family="Arial") +
+    scale_y_continuous(
+      limits=c(-6.2, 4), expand=c(0,0)) +
+    scale_x_discrete(labels=c("0"="Survival", "1"="Mortality")) +
+    scale_color_manual(
+      values=c("1"="orangered", "0"="royalblue"),
+      guide="none"
+    ) +
+    theme_classic() +
+    theme(
+      plot.title = element_text(hjust = 0.5, size=FIG_TEXT_PT, face="plain"),
+      axis.text = element_text(size=FIG_TEXT_PT, color="black"),
+      text = element_text(size=FIG_TEXT_PT, family="Arial"),
+      panel.grid.major = element_blank(),
+      panel.grid.minor = element_blank(),
+      plot.margin = unit(c(0.1,0.5,0.1,0.1), "cm")
+    )
+}
+
+# Shared y-axis label: "Protein z-score" for the first panel of each row
+p_list[[1]] <- p_list[[1]] + labs(y="Protein z-score")
+p_list[[6]] <- p_list[[6]] + labs(y="Protein z-score")
+
+p_final <- wrap_plots(
+  p_list,
+  ncol=5, nrow=2
+)
+
+# Version for the complete Fig 1: the second row of panels sits 0.1 in lower (more space between the two rows).
+# Top margin +0.1 in and bottom margin -0.1 in keep every panel the same size; the bottom labels may
+# overflow the slot slightly, so assemble_figures.Rmd wraps this panel with clip = FALSE.
+p_list_assembled <- p_list
+for (k in 6:10) {
+  p_list_assembled[[k]] <- p_list_assembled[[k]] +
+    theme(plot.margin = unit(c(0.1 + 0.1 * 2.54, 0.5, 0.1 - 0.1 * 2.54, 0.1), "cm"))
+}
+save_plot_object(wrap_plots(p_list_assembled, ncol = 5, nrow = 2), "fig1C_assembled")  # used by assemble_figures.Rmd
+
+# ---- Figure 1C: Plasma protein biomarkers vs mortality (n = 323) ----
+ggsave(
+  file.path(figures_dir, "protein_mortality_fig1C.svg"),
+  plot=p_final,
+  width=unit(11, "in"),
+  height=unit(5.6, "in")
+)
+save_plot_object(p_final, "fig1C")  # used by assemble_figures.Rmd
+save_source_data(p_final, "derivation_protein_mortality_fig1C")
+print(p_final)
+```

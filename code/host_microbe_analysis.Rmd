@@ -1,0 +1,359 @@
+---
+title: "PSFI: host gene expression and plasma bacterial load (derivation cohort)"
+output: html_document
+---
+
+This script tests whether host gene expression and pathway scores in the 309 plasma-analysis patients of the derivation cohort are associated with the plasma bacterial dominance index and pathogen mass. It reads the table written by `microbial_analysis_derivation.Rmd` and the derivation gene counts, fits 8 covariate-adjusted linear models, writes the four `hostmicrobe_lm_pvalues_*.csv` tables to `output/results/`, and draws Fig 3A-H (the whole figure and each panel on its own, with source data).
+
+# Load packages
+
+```{r, results="hide"}
+library(tidyverse)
+library(patchwork)
+
+which_script <- "host_microbe_analysis.Rmd"
+source("cohort_setup.R")  # defines the data, results and figures folders and the cohort helpers
+```
+
+Specify ggplot2 theme
+
+```{r}
+# General theme
+my_theme <- theme(
+    plot.title = element_text(hjust = 0.5, size=FIG_TEXT_PT, face="plain"),
+    axis.text = element_text(size=FIG_TEXT_PT, color="black"),
+    text = element_text(size=FIG_TEXT_PT, family="Arial"),
+    panel.grid.major = element_blank(),
+    panel.grid.minor = element_blank(),
+    plot.margin = unit(c(0.2,0.3,0.1,0.1), "cm")
+  )
+
+# Add "Slope" and BH-adjusted P (from the covariate-adjusted linear model) inside the panel, in two
+# left-aligned lines at the bottom: right side for panels A-D, left side for E-H.
+# The position is a fraction of the panel, converted to data coordinates from the built panel
+# (xlog = TRUE for log10 x axes).
+add_stats <- function(p, slope, padj, side = c("right", "left"), xlog = FALSE) {
+  side <- match.arg(side)
+  # slope with 2 significant figures after the decimal point (7.68, 1.08, 0.078, -0.0033, -0.0050): 2 decimals when |slope| >= 1,
+  # otherwise 2 significant figures; flag "#" keeps a trailing zero
+  s_lab <- if (abs(slope) >= 1) sprintf("%.2f", slope) else formatC(slope, format = "fg", digits = 2, flag = "#")
+  p_lab <- if (padj < 0.001) "< 0.001" else sprintf("= %.3f", padj)
+  pp <- ggplot2::ggplot_build(p)$layout$panel_params[[1]]
+  xr <- pp$x.range; yr <- pp$y.range
+  fx <- if (side == "right") 0.50 else 0.06
+  x0 <- xr[1] + fx * diff(xr); if (xlog) x0 <- 10^x0
+  y1 <- yr[1] + 0.20 * diff(yr)
+  y2 <- yr[1] + 0.07 * diff(yr)
+  p +
+    annotate("text", x = x0, y = y1, label = sprintf("Slope = %s", s_lab), hjust = 0,
+             size = FIG_TEXT_PT / ggplot2::.pt, family = "Arial") +
+    annotate("text", x = x0, y = y2, label = sprintf('P[adj]~"%s"', p_lab), parse = TRUE, hjust = 0,
+             size = FIG_TEXT_PT / ggplot2::.pt, family = "Arial")
+}
+```
+
+Session info
+
+```{r}
+sessionInfo()
+```
+
+# Import data
+
+## Plasma bacterial features
+
+Plasma DNA-seq mNGS: dominance index and pathogen mass per patient (from step 4)
+
+```{r}
+sdi <- read.csv(
+  file.path(results_dir, "bacteria_sdi_dominance_pathogen_mass.csv"),
+  row.names = NULL
+)
+
+sdi <- sdi %>%
+  mutate(across(c(subject_id), as.character))
+
+print(dim(sdi))
+```
+
+## Gene counts
+
+```{r}
+counts <- read.csv(
+  file.path(derivation_dir,  "processed_counts_derivation.csv"),
+  header=TRUE, row.names=1,
+  check.names = FALSE
+)
+print(dim(counts))
+```
+
+Metadata
+
+```{r}
+metadata <- get_clinical(counts_sample_ids(file.path(derivation_dir, "processed_counts_derivation.csv")))   # clinical data from input/metadata.csv
+
+metadata <- metadata %>%
+  mutate(across(c(subject_id, case_control, death), as.character))
+note_controls_not_used(metadata, "metadata.csv (derivation samples)")
+
+metadata <- metadata %>%
+  filter(is.na(case_control) | case_control != "1" | subject_id %in% cohort_subjects)
+
+print(head(metadata))
+```
+
+## Pathways
+
+Reactome pathways
+
+```{r message=FALSE, warning=FALSE}
+reactome <- msigdbr::msigdbr(
+  species = "Homo sapiens",
+  collection = "C2",
+  subcollection = "CP:REACTOME"
+)
+reactome_list <- split(x = reactome$ensembl_gene, f = reactome$gs_name)
+```
+
+# Sample preprocessing
+
+Filter metadata: keep the sepsis cases that have plasma bacterial features
+
+```{r}
+print(dim(metadata))
+metadata <- metadata %>%
+  filter(case_control == "1") %>%
+  inner_join(sdi, by = "subject_id")
+print(dim(metadata))
+stopifnot(nrow(metadata) == 309)
+```
+
+Filter count table
+
+```{r}
+counts <- counts[,metadata$subject_id]
+```
+
+# Calculate pathway scores
+
+Filter genes and convert to logCPM
+
+```{r}
+keep <- rowSums(edgeR::cpm(counts, log=FALSE)>=2) >= (0.2*ncol(counts))
+print(sum(keep))
+
+cpm_df <- edgeR::cpm(counts[keep,], log=TRUE)
+```
+
+Calculate pathway score using ssGSEA from the GSVA package
+
+```{r}
+my_pathways <- c(
+  "REACTOME_NEUTROPHIL_DEGRANULATION",
+  "REACTOME_INTERFERON_ALPHA_BETA_SIGNALING",
+  "REACTOME_TCR_SIGNALING"
+)
+
+pathway_df <- data.frame(subject_id = colnames(counts))
+
+my_ssgsea <- GSVA::ssgseaParam(
+  cpm_df,
+  reactome_list[my_pathways]
+)
+
+pathway_scores <- t(GSVA::gsva(my_ssgsea))
+stopifnot(all(pathway_df$subject_id == rownames(pathway_scores)))
+pathway_df <- bind_cols(pathway_df, pathway_scores)
+```
+
+Merge with metadata
+
+```{r}
+pathway_df <- pathway_df %>%
+  left_join(metadata, by="subject_id")
+```
+
+## Fig 3 data
+
+Add the OLAH and IL1R2 expression (logCPM) and the bacterial pathogen mass (floored at 1e-3 and log10-transformed for the models).
+
+```{r}
+stopifnot(all(colnames(cpm_df) == pathway_df$subject_id))
+pathway_df <- pathway_df %>%
+  mutate(
+    microbe_mass_2     = if_else(microbe_mass < 1e-3, 1e-3, microbe_mass),
+    microbe_mass_2_log = log10(microbe_mass_2),
+    olah  = as.numeric(cpm_df["ENSG00000152463",]),
+    il1r2 = as.numeric(cpm_df["ENSG00000115590",])
+  )
+```
+
+# Linear models
+
+Each model is adjusted for age, sex and malnutrition. Only the 8 models plotted in Fig 3 are fitted. P-values are Benjamini-Hochberg adjusted within each group of plotted tests: the 2 OLAH-by-microbial-feature tests (3A-B), the 4 pathway-by-gene tests (3E-H), and no correction for the single test in each of 3C and 3D. The tables are written to `output/results/`.
+
+```{r}
+fit_lm <- function(y, x) {
+  my_lm <- lm(as.formula(paste0(y, " ~ ", x, " + age + sex + malnut_mod_sev")), data = pathway_df)
+  cf <- coef(summary(my_lm))
+  data.frame(slope = cf[x, "Estimate"], PVal = cf[x, "Pr(>|t|)"])
+}
+
+# Fig 3A-B: OLAH vs dominance index and pathogen mass (2 tests)
+gene_micro <- bind_rows(
+  cbind(gene = "olah", microbe_feature = "dominance_index", fit_lm("olah", "dominance_index")),
+  cbind(gene = "olah", microbe_feature = "microbe_mass_2",  fit_lm("olah", "microbe_mass_2_log"))
+) %>% mutate(adj.PVal = p.adjust(PVal, method = "BH"))
+write.csv(gene_micro, file.path(results_dir, "hostmicrobe_lm_pvalues_OLAH_IL1R2_dominance_mass.csv"), row.names = FALSE)
+
+# Fig 3C: neutrophil degranulation vs dominance index (1 test)
+path_dom <- cbind(pathway = "REACTOME_NEUTROPHIL_DEGRANULATION",
+                  fit_lm("REACTOME_NEUTROPHIL_DEGRANULATION", "dominance_index")) %>%
+  mutate(adj.PVal = p.adjust(PVal, method = "BH"))
+write.csv(path_dom, file.path(results_dir, "hostmicrobe_lm_pvalues_bacteria_dominance_pathway_score.csv"), row.names = FALSE)
+
+# Fig 3D: neutrophil degranulation vs pathogen mass (1 test)
+path_mass <- cbind(pathway = "REACTOME_NEUTROPHIL_DEGRANULATION",
+                   fit_lm("REACTOME_NEUTROPHIL_DEGRANULATION", "microbe_mass_2_log")) %>%
+  mutate(adj.PVal = p.adjust(PVal, method = "BH"))
+write.csv(path_mass, file.path(results_dir, "hostmicrobe_lm_pvalues_bacteria_mass_pathway_score.csv"), row.names = FALSE)
+
+# Fig 3E-H: TCR and interferon pathway scores vs IL1R2 and OLAH (4 tests)
+path_gene <- bind_rows(lapply(c("REACTOME_TCR_SIGNALING", "REACTOME_INTERFERON_ALPHA_BETA_SIGNALING"), function(i) {
+  bind_rows(lapply(c("olah", "il1r2"), function(j) cbind(pathway = i, gene = j, fit_lm(i, j))))
+})) %>% mutate(adj.PVal = p.adjust(PVal, method = "BH"))
+write.csv(path_gene, file.path(results_dir, "hostmicrobe_lm_pvalues_OLAH_IL1R2_pathway_score.csv"), row.names = FALSE)
+
+# Statistics of the 8 panels shown in Fig 3
+st <- list(
+  A = gene_micro %>% filter(gene == "olah",  microbe_feature == "dominance_index"),
+  B = gene_micro %>% filter(gene == "olah",  microbe_feature == "microbe_mass_2"),
+  C = path_dom   %>% filter(pathway == "REACTOME_NEUTROPHIL_DEGRANULATION"),
+  D = path_mass  %>% filter(pathway == "REACTOME_NEUTROPHIL_DEGRANULATION"),
+  E = path_gene  %>% filter(pathway == "REACTOME_TCR_SIGNALING", gene == "il1r2"),
+  F = path_gene  %>% filter(pathway == "REACTOME_TCR_SIGNALING", gene == "olah"),
+  G = path_gene  %>% filter(pathway == "REACTOME_INTERFERON_ALPHA_BETA_SIGNALING", gene == "il1r2"),
+  H = path_gene  %>% filter(pathway == "REACTOME_INTERFERON_ALPHA_BETA_SIGNALING", gene == "olah")
+)
+stopifnot(all(vapply(st, nrow, 1L) == 1L))
+bind_rows(st, .id = "panel")
+```
+
+# Figure 3
+
+Fig 3A-B: OLAH expression vs bacterial dominance index and pathogen mass.
+Fig 3C-D: neutrophil degranulation score vs bacterial dominance index and pathogen mass.
+Fig 3E-H: TCR signaling and interferon-alpha/beta signaling scores vs IL1R2 and OLAH expression.
+
+```{r}
+col_gene <- "#F28E2B"; col_neut <- "#3A7CA5"; col_tcr <- "#E8573C"; col_ifn <- "#3E9B5A"
+
+# x axes shared by the panels
+x_dom  <- scale_x_continuous(limits = c(0, 1), expand = c(0, 0), breaks = seq(0, 1, 0.25),
+                             labels = function(x) sprintf("%.2f", x))
+# log axis: one label per decade
+x_mass <- scale_x_continuous(
+  transform = "log10",
+  breaks = 10^(-3:1),
+  labels = c("0.001", "0.01", "0.1", "1", "10"))
+x_expr <- function(gene) {
+  if (gene == "olah") scale_x_continuous(breaks = c(-4, 0, 5, 10)) else scale_x_continuous()
+}
+
+scatter <- function(x, y, color, title, xlab, ylab, xscale) {
+  ggplot(pathway_df, aes(x = .data[[x]], y = .data[[y]])) +
+    geom_point(size = 0.7) +
+    geom_smooth(method = "lm", color = color, fill = color) +
+    xscale +
+    labs(title = title, x = xlab, y = ylab) +
+    coord_cartesian(clip = "off") +
+    theme_classic() + my_theme
+}
+
+olah_y   <- expression(italic("OLAH") ~ "expression")
+olah_lim <- scale_y_continuous(limits = c(-4.5, 10.5), expand = c(0, 0), breaks = c(-4, 0, 5, 10))
+
+pA <- scatter("dominance_index", "olah", col_gene,
+              expression(italic("OLAH") ~ "vs dominance index"),
+              "Bacterial dominance index", olah_y, x_dom) + olah_lim
+pB <- scatter("microbe_mass_2", "olah", col_gene,
+              expression(italic("OLAH") ~ "vs pathogen mass"),
+              "Bacterial pathogen mass", olah_y, x_mass) + olah_lim
+pC <- scatter("dominance_index", "REACTOME_NEUTROPHIL_DEGRANULATION", col_neut,
+              "Neutrophil degranulation\nvs dominance index",
+              "Bacterial dominance index", "Pathway score", x_dom) +
+  scale_y_continuous(breaks = c(0.1, 0.3, 0.5, 0.7, 0.9))
+pD <- scatter("microbe_mass_2", "REACTOME_NEUTROPHIL_DEGRANULATION", col_neut,
+              "Neutrophil degranulation\nvs pathogen mass",
+              "Bacterial pathogen mass", "Pathway score", x_mass) +
+  scale_y_continuous(breaks = c(0.1, 0.3, 0.5, 0.7, 0.9))
+pE <- scatter("il1r2", "REACTOME_TCR_SIGNALING", col_tcr,
+              expression("TCR signaling vs" ~ italic("IL1R2")),
+              expression(italic("IL1R2") ~ "expression"), "Pathway score", x_expr("il1r2"))
+pF <- scatter("olah", "REACTOME_TCR_SIGNALING", col_tcr,
+              expression("TCR signaling vs" ~ italic("OLAH")),
+              expression(italic("OLAH") ~ "expression"), "Pathway score", x_expr("olah"))
+ifn_y <- scale_y_continuous(limits = c(-0.03, 1.1), expand = c(0, 0), breaks = c(0, 0.4, 0.8, 1.1))
+pG <- scatter("il1r2", "REACTOME_INTERFERON_ALPHA_BETA_SIGNALING", col_ifn,
+              expression("IFN-" * alpha * "/" * beta ~ "signaling vs" ~ italic("IL1R2")),
+              expression(italic("IL1R2") ~ "expression"), "Pathway score", x_expr("il1r2")) + ifn_y
+pH <- scatter("olah", "REACTOME_INTERFERON_ALPHA_BETA_SIGNALING", col_ifn,
+              expression("IFN-" * alpha * "/" * beta ~ "signaling vs" ~ italic("OLAH")),
+              expression(italic("OLAH") ~ "expression"), "Pathway score", x_expr("olah")) + ifn_y
+
+panels <- list(A = pA, B = pB, C = pC, D = pD, E = pE, F = pF, G = pG, H = pH)
+for (k in names(panels)) panels[[k]] <- add_stats(panels[[k]], st[[k]]$slope, st[[k]]$adj.PVal,
+                                                  side = if (k %in% c("A", "B", "C", "D")) "right" else "left",
+                                                  xlog = k %in% c("B", "D"))
+
+save_plot_object(panels, "fig3_panels")  # used by assemble_figures.Rmd
+fig3 <- wrap_plots(panels, nrow = 2) + plot_annotation(tag_levels = "a") &
+  theme(plot.tag = element_text(face = "bold", size = FIG_TAG_PT, family = "Arial"))
+fig3
+```
+
+Export the figure and the data behind each panel
+
+```{r}
+# The whole figure (panels A-H) ...
+ggsave(
+  file.path(figures_dir, "host_microbe_fig3.svg"),
+  plot = fig3, units = "in", width = 12, height = 6.1
+)
+ggsave(
+  file.path(figures_dir, "host_microbe_fig3.png"),
+  plot = fig3, units = "in", width = 12, height = 6.1, dpi = 600
+)
+
+# ... and each panel on its own (svg and png): host_microbe_fig3A ... host_microbe_fig3H
+for (k in names(panels)) {
+  ggsave(
+    file.path(figures_dir, sprintf("host_microbe_fig3%s.svg", k)),
+    plot = panels[[k]], units = "in", width = 3.4, height = 3.6
+  )
+  ggsave(
+    file.path(figures_dir, sprintf("host_microbe_fig3%s.png", k)),
+    plot = panels[[k]], units = "in", width = 3.4, height = 3.6, dpi = 600
+  )
+}
+
+# Source data: one csv per panel (the plotted x and y values and the model covariates)
+src_dir <- file.path(results_dir, "source_data")
+dir.create(src_dir, recursive = TRUE, showWarnings = FALSE)
+panel_vars <- list(
+  A = c("dominance_index", "olah"),
+  B = c("microbe_mass_2", "microbe_mass_2_log", "olah"),
+  C = c("dominance_index", "REACTOME_NEUTROPHIL_DEGRANULATION"),
+  D = c("microbe_mass_2", "microbe_mass_2_log", "REACTOME_NEUTROPHIL_DEGRANULATION"),
+  E = c("il1r2", "REACTOME_TCR_SIGNALING"),
+  F = c("olah", "REACTOME_TCR_SIGNALING"),
+  G = c("il1r2", "REACTOME_INTERFERON_ALPHA_BETA_SIGNALING"),
+  H = c("olah", "REACTOME_INTERFERON_ALPHA_BETA_SIGNALING")
+)
+for (k in names(panel_vars)) {
+  pathway_df %>%
+    dplyr::select(dplyr::any_of(c("sample_name", "subject_id", "death", "case_control",
+                                  "age", "sex", "malnut_mod_sev")), dplyr::all_of(panel_vars[[k]])) %>%
+    write.csv(file.path(src_dir, sprintf("derivation_host_microbe_fig3_panel%s.csv", k)), row.names = FALSE)
+}
+```

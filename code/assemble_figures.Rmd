@@ -1,0 +1,190 @@
+---
+title: "Assemble the complete multi-panel manuscript figures"
+output: html_document
+---
+
+Run this after the other scripts. Each script saves its finished panel as an R object in
+`output/results/plot_objects/` (`save_plot_object()` in `cohort_setup.R`). This script puts those panels
+together, adds the panel letters, and writes each complete figure to `output/figures/complete_figures/` as a
+600 dpi PNG, an SVG and a PDF.
+
+Fig 3 and Fig 4 are rebuilt here from the panels saved by `host_microbe_analysis.Rmd` and
+`mortality_classifier.Rmd`, so their panel letters match the other figures.
+
+```{r}
+library(tidyverse)
+library(patchwork)
+
+which_script <- "assemble_figures.Rmd"
+source("cohort_setup.R")  # defines the results and figures folders, the figure text sizes and the line widths
+
+obj_dir <- file.path(results_dir, "plot_objects")
+out_dir <- file.path(figures_dir, "complete_figures")
+dir.create(out_dir, recursive = TRUE, showWarnings = FALSE)
+
+get_panel <- function(name) {
+  f <- file.path(obj_dir, paste0(name, ".rds"))
+  if (!file.exists(f)) stop("Missing ", f, ": run the script that creates this panel first (see docs/figure_to_script_map.csv)")
+  readRDS(f)
+}
+
+# Every panel keeps its own point sizes (12 pt text everywhere), so each panel is given a slot of
+# the size it was drawn at; nothing is stretched. Panel letters: bold Arial (FIG_TAG_PT), top left.
+tag_theme <- theme(plot.tag = element_text(size = FIG_TAG_PT, face = "bold", family = "Arial"))
+
+# Composite panels (patchwork / cowplot objects) are wrapped so each gets exactly one letter
+w <- function(p) patchwork::wrap_elements(full = p)
+
+save_complete <- function(p, name, width, height) {
+  ggsave(file.path(out_dir, paste0(name, ".svg")), plot = p, width = width, height = height, units = "in", bg = "white")  # white (not transparent) background, e.g. Fig 4 is a grid object
+  # ggsave() (cohort_setup.R) writes the matching 600 dpi PNG next to the SVG
+  # Vector PDF of the same figure (Cairo PDF embeds the fonts; plain pdf() is the fallback)
+  pdf_file <- file.path(out_dir, paste0(name, ".pdf"))
+  tryCatch(
+    ggsave(pdf_file, plot = p, width = width, height = height, units = "in", device = grDevices::cairo_pdf, bg = "white"),
+    error = function(e) ggsave(pdf_file, plot = p, width = width, height = height, units = "in", device = grDevices::pdf, bg = "white")
+  )
+  message("Wrote ", name, " (.png, .svg and .pdf), ", width, " x ", height, " in at 600 dpi")
+}
+```
+
+# Figure 1: A volcano, B GSEA, C plasma proteins, D CIBERSORTx cell types
+
+All main figures are 12 in wide, so the panel letters (bold Arial, 15 pt) look the same size in every figure.
+
+```{r}
+# Layout constants (inches / relative widths) for Fig 1:
+FIG1_A_SHIFT_IN <- 0.187   # panel A is moved left by this much so its y axis lines up with the y axis of panel C
+FIG1_AB_WIDTHS  <- c(3.6, 8.4)   # relative widths of panels A and B
+fig1A <- get_panel("fig1A") +
+  theme(plot.margin = ggplot2::margin(0.3 / 2.54, 1 / 2.54, 0.7 / 2.54, -FIG1_A_SHIFT_IN, unit = "in"))   # margins (top, right, bottom, left) in inches; the left side is shifted by FIG1_A_SHIFT_IN
+FIG1_B_HEIGHT_FRAC <- 0.935   # GSEA panel B is drawn at this fraction of the height of A (white space below)
+FIG1_B_KEY_IN      <- 0.34   # legend key size of panel B (about 1.4x the default), text stays 12 pt
+fig1B <- get_panel("fig1B") + theme(legend.key.size = unit(FIG1_B_KEY_IN, "in"))
+FIG1_B_DOWN_FRAC <- 0.0636   # panel B is moved down by this fraction of the row height (0.23 in); size unchanged
+fig1B_short <- w((plot_spacer() / w(fig1B) / plot_spacer()) + plot_layout(heights = c(FIG1_B_DOWN_FRAC, FIG1_B_HEIGHT_FRAC, 1 - FIG1_B_HEIGHT_FRAC - FIG1_B_DOWN_FRAC)))
+fig1_top <- (fig1A | fig1B_short) + plot_layout(widths = FIG1_AB_WIDTHS)
+# The y axis of panel A could not be moved with a negative plot margin (it stayed 0.23 in to the right of the y axis of panel C),
+# so C and D are lined up with A instead: each is wrapped in a (tiny) spacer layout, which by itself adds a fixed 0.22 in of
+# left offset (patchwork's default margin and gap). Measured: this puts the y axes of C and D within about 0.05 in of A's.
+# Increase FIG1_C_RIGHT_IN / FIG1_D_RIGHT_IN to move C / D further right, or decrease them (not below 0).
+FIG1_C_RIGHT_IN <- 0.01
+FIG1_D_RIGHT_IN <- 0.01
+# zero_margin = TRUE also removes the 5.5 pt outer margin of the wrapper (0.076 in): used for D, which sat 0.067 in right of A and C
+shift_right <- function(p, dx, zero_margin = FALSE) w((plot_spacer() | p) + plot_layout(widths = c(dx, 12 - dx)) +
+  (if (zero_margin) plot_annotation(theme = theme(plot.margin = margin(0, 0, 0, 0))) else NULL))
+fig1 <- fig1_top /
+  shift_right(patchwork::wrap_elements(full = get_panel("fig1C_assembled"), clip = FALSE), FIG1_C_RIGHT_IN) /
+  shift_right(w(get_panel("fig1D")), FIG1_D_RIGHT_IN, zero_margin = TRUE) +
+  plot_layout(heights = c(3.6, 5.9, 4.8)) &   # row heights: 3.6 in (a, b), 5.9 in (c), 4.8 in (d); all text is 12 pt
+  tag_theme
+fig1 <- fig1 + plot_annotation(tag_levels = "a")
+print(fig1)
+save_complete(fig1, "Fig1_complete", width = 12, height = 14.3)
+```
+
+# Figure 2: A-C bacterial metagenome, D Bray-Curtis PCoA, E bacterial pathogens, F plasma DNA virome, G blood RNA virome
+
+```{r}
+ab <- get_panel("fig2ABC_panels")
+fig2 <- (ab$A | ab$B | ab$C) /
+  (w((w(get_panel("fig2D")) | plot_spacer()) + plot_layout(widths = c(5.7, 0.3))) |   # D (with its legend at the right) sits at the left of its half
+     w(get_panel("fig2E"))) /
+  (w(get_panel("fig2F")) | w(get_panel("fig2G"))) +
+  plot_layout(heights = c(3.8, 4.7, 4.4)) &
+  tag_theme
+fig2 <- fig2 + plot_annotation(tag_levels = "a")
+print(fig2)
+save_complete(fig2, "Fig2_complete", width = 12, height = 12.9)
+```
+
+# Figure 3: host-microbe associations (A-H)
+
+```{r}
+fig3 <- wrap_plots(get_panel("fig3_panels"), nrow = 2) & tag_theme
+fig3 <- fig3 + plot_annotation(tag_levels = "a")
+print(fig3)
+save_complete(fig3, "Fig3_complete", width = 12, height = 6.1)
+```
+
+# Figure 4: mortality classifier ROC curves and AUCs, derivation cohort (A-D)
+
+```{r, fig.width=11, fig.height=6.5}
+# Fig 4 is placed on an exact grid in mortality_classifier.Rmd (C directly under A, equal plot boxes,
+# identical panel letters), so it is loaded as a finished figure rather than re-tagged here
+fig4 <- get_panel("fig4_complete")
+grid::grid.newpage(); grid::grid.draw(fig4)
+dims4 <- get_panel("fig4_dims")   # canvas size computed in mortality_classifier.Rmd (no spare white space)
+save_complete(fig4, "Fig4_complete", width = dims4$W, height = dims4$H)
+```
+
+# Figure 5: A OLAH ROC (validation), B sTREM1 ROC (validation), C validation GSEA, D EARLI GSEA
+
+Left column A and B, right column C and D, so the letters follow the manuscript.
+
+```{r}
+# Fig 5 layout. Left column: ROC plots (a, b); right column: GSEA plots (c, d). Each row is FIG5_ROW_H in high, and the GSEA plot of
+# each row is FIG5_GSEA_H_IN high (with its title), so c and d have the same plot box.
+FIG5_GSEA_H_IN <- 4.50      # GSEA plot height (with title)
+FIG5_GSEA_DOWN_IN <- 0.28   # GSEA plots c and d are pushed down so their boxes start at the same height as the ROC boxes of a and b
+# The GSEA panel has blank space to the left of its pathway labels. shift_left() slides the panel left by FIG5_GSEA_SHIFT_IN
+# into the blank right-hand edge of the ROC column. The plot box, labels and legend keep their size.
+FIG5_GSEA_SHIFT_IN <- 0.4
+shift_left <- function(p, dx = FIG5_GSEA_SHIFT_IN) patchwork::wrap_elements(full = grid::grobTree(
+  ggplot2::ggplotGrob(p),
+  vp = grid::viewport(x = grid::unit(-dx, "in"), width = grid::unit(1, "npc") + grid::unit(dx, "in"), just = "left")), clip = FALSE)
+gsea_row <- function(p) w((plot_spacer() / shift_left(p) / plot_spacer()) + plot_layout(heights = c(FIG5_GSEA_DOWN_IN, FIG5_GSEA_H_IN, 0.03)))
+# Arrangement: column 1 = a (OLAH ROC) over b (sTREM1 ROC); column 2 = c (GSEA, validation cohort) over d (GSEA, adult EARLI cohort).
+# The letters follow the file and source-data names (fig5A ... fig5D).
+# Canvas is 12 in wide like Figs 1-3, so the 12 pt text looks the same in every main figure. The ROC plots sit in a FIG5_ROC_IN-wide cell;
+# a spacer of FIG5_PAD_IN fills the rest of the width between the two columns.
+FIG5_CANVAS_W <- 12
+FIG5_GSEA_COL_IN <- 6.90   # GSEA column width (in); the right-hand ROC pad is whatever is left of the 12 in canvas
+FIG5_ROC_IN <- 4.5   # width of the ROC cell (in); the ROC plots grow with it (rows are taller too)
+FIG5_ROW_H <- 4.8     # height of each row (in); canvas height = 2 x FIG5_ROW_H
+FIG5_PAD_IN <- FIG5_CANVAS_W - (FIG5_ROC_IN + FIG5_GSEA_COL_IN)
+roc_pad <- function(p) w((p | plot_spacer()) + plot_layout(widths = c(FIG5_ROC_IN, FIG5_PAD_IN)))
+fig5 <- patchwork::wrap_plots(
+  roc_pad(get_panel("fig5A")), roc_pad(get_panel("fig5B")),    # column 1: a over b
+  gsea_row(get_panel("fig5C")), gsea_row(get_panel("fig5D")),  # column 2: c over d
+  ncol = 2, byrow = FALSE, widths = c(FIG5_ROC_IN + FIG5_PAD_IN, FIG5_GSEA_COL_IN), heights = c(1, 1)) &
+  tag_theme
+fig5 <- fig5 + plot_annotation(tag_levels = "a")
+print(fig5)
+save_complete(fig5, "Fig5_complete", width = FIG5_CANVAS_W, height = 2 * FIG5_ROW_H)
+```
+
+# Supplementary Figure 2: all 23 CIBERSORTx cell types (violins) with the statistics table beside them
+
+The violin panel (6.5 x 10.8 in) and the table (4.5 x 10.8 in), both at 12 pt text, share the same row order, so each row of the
+table sits next to its violin.
+
+```{r}
+supp2 <- (w(get_panel("suppfig2_violin")) | w(get_panel("suppfig2_table"))) +
+  plot_layout(widths = c(6.5, 4.5)) & tag_theme   # violin panel and table widths (in), as drawn in cibersortx_neutrophil_mortality.Rmd
+supp2 <- supp2 + plot_annotation(tag_levels = "a")   # panel letters a (violins) and b (table), as in the other figures
+print(supp2)
+save_complete(supp2, "SuppFig2_complete", width = 11, height = 10.8)
+```
+
+# Supplementary Figure 3: A plasma DNA virome mass, B whole-blood RNA virome mass
+
+```{r}
+supp3 <- (get_panel("suppfig3A") | get_panel("suppfig3B")) & tag_theme
+supp3 <- supp3 + plot_annotation(tag_levels = "a")
+print(supp3)
+# 8 in wide: each panel gets a 4 in cell, the same width as one of the three panels A-C of Fig 2, so the box plots match
+save_complete(supp3, "SuppFig3_complete", width = 8, height = 3.8)
+```
+
+# Supplementary Figure 4: GSEA, Banerjee et al. cohort
+
+```{r}
+save_complete(get_panel("suppfig4"), "SuppFig4_complete", width = 6.63, height = 3.57)   # canvas size chosen so the plot box is about the same size as the box of Fig 1B
+```
+
+Session info
+
+```{r}
+sessionInfo()
+```

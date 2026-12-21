@@ -1,0 +1,954 @@
+---
+title: "CIBERSORTx neutrophil-state deconvolution and mortality"
+subtitle: "Mixture prep -> CIBERSORTx (external) -> cell-type fractions, figures and table"
+output: html_document
+---
+
+Cell type proportions (CIBERSORTx, Kwok et al. 2023 whole-blood single-cell reference) for
+the derivation cohort (batch 1).
+
+Steps:
+
+1. Build the signature matrix from the Kwok et al. single-cell atlas (section 1 below).
+   Needs the 3.5 GB raw Kwok files, which are kept in `reference/kwok_2023/`. The chunk is
+   `eval = FALSE` (run it by hand; ~20 GB RAM). Its output,
+   `Kwok-et-al_2023_ref_mat.txt`, is written to `reference/kwok_2023/`.
+2. Prepare the mixture file (section 2 below) and upload it to CIBERSORTx.
+3. Run CIBERSORTx on the website (section 3 below).
+4. Cell-type fractions, Wilcoxon tests, figures and table (section 4 below). Needs the
+   downloaded results CSV in `input/`.
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+source("cohort_setup.R")  # defines the paths (cohort_dir, results_dir, figures_dir, derivation_dir), the cohort lists, get_clinical() and the figure settings
+cibersortx_dir <- file.path(results_dir, "cibersortx")           # tables
+cibersortx_fig_dir <- file.path(figures_dir, "cibersortx")        # figures
+dir.create(cibersortx_dir, showWarnings = FALSE, recursive = TRUE)
+dir.create(cibersortx_fig_dir, showWarnings = FALSE, recursive = TRUE)
+# Folder holding the raw Kwok et al. files (3.5 GB; not in this repository)
+kwok_dir <- file.path(cohort_dir, "reference", "kwok_2023")
+```
+
+# 1. Build the CIBERSORTx signature matrix (Kwok et al. reference)
+
+**This chunk is not run when the script is knitted** (`eval = FALSE`). It needs the Kwok et al. 2023
+single-cell files in `reference/kwok_2023/`, which are not in this repository, and it only prepares the
+reference file for the CIBERSORTx web server. The CIBERSORTx results used below are already in `input/`.
+To run it, download the Kwok files and set `eval = TRUE`.
+
+Builds the signature-matrix input from the Kwok et al. 2023 single-cell whole-blood
+reference: 100 cells/population (seed 123), apoptosing neutrophils excluded, matching
+the paper's Methods. Raw UMI counts are written out; CIBERSORTx normalizes internally.
+
+Expects in `kwok_dir` (`reference/kwok_2023/`): `Kwok-et-al_2023_BD-Rhapsody_whole-blood_RNA-counts.mtx`,
+`_barcodes.tsv`, `_features.tsv` and `Kwok-et-al_2023_BD-Rhapsody_whole-blood_cell-metadata.tsv`.
+Writes `Kwok-et-al_2023_ref_mat.txt` to `kwok_dir`, the file uploaded in section 3.
+
+```{r build_kwok_reference, eval=FALSE}
+library(Seurat)
+
+mtx_      <- file.path(kwok_dir, "Kwok-et-al_2023_BD-Rhapsody_whole-blood_RNA-counts.mtx")
+cells_    <- file.path(kwok_dir, "Kwok-et-al_2023_BD-Rhapsody_whole-blood_RNA-counts_barcodes.tsv")
+features_ <- file.path(kwok_dir, "Kwok-et-al_2023_BD-Rhapsody_whole-blood_RNA-counts_features.tsv")
+
+metadata_ <- read.csv(file.path(kwok_dir, "Kwok-et-al_2023_BD-Rhapsody_whole-blood_cell-metadata.tsv"),
+                      sep="\t")
+
+# Exclude apoptosing neutrophils entirely, per paper's Methods
+metadata_ <- metadata_[metadata_$fine_annot != "Apoptosing_neutrophils", ]
+
+mtx_obj <- ReadMtx(mtx=mtx_, cells=cells_, features=features_, feature.column = 1)
+seurat_obj <- CreateSeuratObject(mtx_obj)
+
+# 100 cells max per remaining fine_annot population
+set.seed(123)
+sampled_cells <- sapply(unique(metadata_$fine_annot), function(x) sample(rownames(metadata_[metadata_$fine_annot==x, ]),
+                                                                         size=min(100, nrow(metadata_[metadata_$fine_annot==x, ])), replace=F))
+
+seurat_obj[["cell_name"]] <- colnames(seurat_obj)
+mtx_obj_filt <- subset(x = seurat_obj, subset = cell_name %in% as.vector(unlist(sampled_cells)))
+
+raw_assay <- GetAssayData(object = mtx_obj_filt, assay = "RNA", layer = "counts")
+colnames(raw_assay) <- sapply(colnames(raw_assay), function(x) metadata_[x, "fine_annot"])
+colnames(raw_assay) <- gsub("[^[:alnum:]]", " ", colnames(raw_assay))
+raw_assay <- data.frame(gene_name=rownames(raw_assay), raw_assay, check.names = F, check.rows = F)
+
+write.table(raw_assay, file.path(kwok_dir, "Kwok-et-al_2023_ref_mat.txt"),
+            quote = F, row.names = F, sep = "\t")
+```
+
+# 2. Prepare the CIBERSORTx mixture file (derivation cohort, batch 1)
+
+The chunk below mirrors the manuscript's own sample/gene-filtering code: batch 1 (derivation cohort) sepsis cases on the
+cohort list (no plasma requirement), samples with >= 1e6 total gene counts, genes with CPM >= 2
+in at least 20% of samples, TMM-normalized CPM (linear space). Writes the
+mixture file to upload to CIBERSORTx's "Impute Cell Fractions" module, plus
+the sample/mortality-group list every downstream section joins against.
+
+
+```{r mixture_prep}
+## ---------------------------------------------------------------------------
+## Mixture prep for CIBERSORTx (all batch 1 sepsis cases on the cohort list).
+##   Samples: the cases on the cohort list (case_control == "1" in input/metadata.csv),
+##            all with >= 1e6 total gene counts.  No plasma-mNGS requirement.
+##   Genes:   CPM >= 2 in >= 20% of the analysed samples (edgeR::cpm, linear scale), TMM-normalised.
+## Input : processed_counts_derivation.csv, input/metadata.csv
+## Output: output/results/cibersortx/host_cibersortx_mixture_mortality.txt
+##           (tab-delimited; upload to CIBERSORTx "Impute Cell Fractions")
+##         output/results/cibersortx/host_cibersortx_mortality_samples.csv
+##           (sample_name = subject_id, mort_inhosp, age, sex, malnut_mod_sev)
+## ---------------------------------------------------------------------------
+
+suppressPackageStartupMessages({
+  library(edgeR)
+  library(tidyverse)
+})
+
+IN_DIR  <- derivation_dir
+OUT_DIR <- cibersortx_dir
+dir.create(OUT_DIR, showWarnings = FALSE, recursive = TRUE)
+
+MIN_TOTAL_COUNTS <- 1e6   # per-sample depth 
+MIN_CPM          <- 2     # gene filter: CPM >= 2
+MIN_SAMPLE_FRAC  <- 0.2   # in at least 20% of samples
+
+## ---- Metadata: the sepsis cases ----
+metadata <- get_clinical(counts_sample_ids(file.path(IN_DIR, "processed_counts_derivation.csv"))) %>%
+  mutate(across(c(subject_id, case_control, death), as.character))
+note_controls_not_used(metadata, "metadata.csv (derivation samples)")
+# all cohort cases 
+metadata <- metadata %>%
+  filter(case_control == "1", subject_id %in% cohort_subjects)
+stopifnot(nrow(metadata) == length(cohort_subjects))
+cat(sprintf("Cases in the cohort list: %d\n", nrow(metadata)))
+
+## ---- Counts ----
+counts_raw <- read.csv(file.path(IN_DIR, "processed_counts_derivation.csv"),
+                       header = TRUE, row.names = 1, check.names = FALSE)
+gene_name <- counts_raw$gene_name
+counts <- as.matrix(counts_raw[, colnames(counts_raw) != "gene_name"])
+storage.mode(counts) <- "integer"
+
+stopifnot(all(metadata$subject_id %in% colnames(counts)))
+counts <- counts[, metadata$subject_id, drop = FALSE]
+
+## ---- Sample depth: >= 1e6 total gene counts ----
+tot <- colSums(counts)
+cat(sprintf("Samples with total counts >= %.0e: %d / %d (min total = %s)\n",
+            MIN_TOTAL_COUNTS, sum(tot >= MIN_TOTAL_COUNTS), length(tot),
+            format(min(tot), big.mark = ",")))
+keep_samples <- tot >= MIN_TOTAL_COUNTS
+counts   <- counts[, keep_samples, drop = FALSE]
+metadata <- metadata[keep_samples, , drop = FALSE]
+
+## ---- Gene filter: CPM >= 2 in >= 20% of samples ----
+keep <- rowSums(edgeR::cpm(counts, log = FALSE) >= MIN_CPM) >= (MIN_SAMPLE_FRAC * ncol(counts))
+cat(sprintf("Genes kept by CPM >= %d in >= %.0f%% of %d samples: %d / %d\n",
+            MIN_CPM, 100 * MIN_SAMPLE_FRAC, ncol(counts), sum(keep), length(keep)))
+counts    <- counts[keep, , drop = FALSE]
+gene_name <- gene_name[keep]
+
+## CIBERSORTx needs HUGO symbols: drop rows with no symbol
+has_symbol <- !is.na(gene_name) & nzchar(gene_name)
+cat(sprintf("Dropping %d kept genes with no gene symbol\n", sum(!has_symbol)))
+counts    <- counts[has_symbol, , drop = FALSE]
+gene_name <- gene_name[has_symbol]
+rownames(counts) <- make.unique(gene_name)
+
+## ---- TMM-normalised CPM ----
+dge <- DGEList(counts = counts)
+dge <- calcNormFactors(dge, method = "TMM")
+cpm_mat <- cpm(dge, normalized.lib.sizes = TRUE, log = FALSE)
+
+## ---- Collapse duplicate gene symbols (highest mean CPM kept) ----
+plain_symbol <- str_remove(rownames(cpm_mat), "\\.[0-9]+$")
+dedup_df <- tibble(plain_symbol, mean_cpm = rowMeans(cpm_mat), row_idx = seq_len(nrow(cpm_mat))) %>%
+  group_by(plain_symbol) %>%
+  slice_max(order_by = mean_cpm, n = 1, with_ties = FALSE) %>%
+  ungroup()
+cat(sprintf("Collapsed %d duplicate-symbol rows -> %d unique symbols\n",
+            sum(duplicated(plain_symbol)), nrow(dedup_df)))
+
+mixture_mat <- cpm_mat[dedup_df$row_idx, , drop = FALSE]
+rownames(mixture_mat) <- dedup_df$plain_symbol
+
+write_tsv(as_tibble(mixture_mat, rownames = "GeneSymbol"),
+          file.path(OUT_DIR, "host_cibersortx_mixture_mortality.txt"))
+
+## ---- Sample universe for the downstream mortality analysis ----
+samples_out <- metadata %>%
+  transmute(sample_name = subject_id, subject_id,
+            sex, age, malnut_mod_sev,
+            mort_inhosp = as.integer(death))
+stopifnot(all(samples_out$sample_name == colnames(mixture_mat)))
+write_csv(samples_out, file.path(OUT_DIR, "host_cibersortx_mortality_samples.csv"))
+
+cat(sprintf("\nWrote host_cibersortx_mixture_mortality.txt: %d genes x %d samples\n",
+            nrow(mixture_mat), ncol(mixture_mat)))
+cat("Group sizes (mort_inhosp):\n")
+print(table(samples_out$mort_inhosp, useNA = "ifany"))
+```
+
+
+# 3. Run CIBERSORTx (external -- not a script)
+
+This step happens on the [CIBERSORTx web portal](https://cibersortx.stanford.edu/),
+not in R. Steps:
+
+1. **Create Signature Matrix.** Upload `Kwok-et-al_2023_ref_mat.txt` (from
+   Section 1) to the "Create Signature Matrix" analysis module (min. expression =
+   0.25, replicates = 100, sampling = 0.5, matching Kwok et al.'s Methods).
+   Download the resulting signature matrix once the job finishes, and rename it to a
+   short file name (long dotted names are mangled by the web portal).
+2. **Impute Cell Fractions.** Upload the signature matrix from step 1 together with
+   `host_cibersortx_mixture_mortality.txt` (from Section 2) to the "Impute Cell
+   Fractions" module. Enable batch correction (S-mode, with
+   `Kwok-et-al_2023_ref_mat.txt` as the reference sample file), disable quantile
+   normalisation, and use 1000 permutations. S-mode correction
+   depends on the uploaded mixture, so any change to the cohort changes the fractions.
+3. **Download the results CSV.** Save it as
+   `CIBERSORTx_Job_Results_Kwok_sc_ref_mortality.csv` (or update
+   `CIBERSORTX_FILE_NAME` in Section 4.2 below to match whatever it's
+   actually named) into the project's `input/` folder -- Section 4 reads it
+   from there (`CIBERSORTX_FILE`).
+
+Everything from Section 4 onward reads that downloaded CSV directly; there's
+no further CIBERSORTx-side step after this.
+
+
+
+# 4. Manuscript figures and table (cell-type fractions, Wilcoxon tests)
+
+## 4.1 Setup (libraries, paths, fonts, theme, colors)
+
+
+```{r}
+suppressPackageStartupMessages({
+  library(tidyverse)
+  library(patchwork)
+  library(ggbeeswarm)
+  library(systemfonts)
+  library(ragg)
+  library(openxlsx)
+})
+
+IN_DIR  <- cibersortx_dir
+OUT_DIR <- cibersortx_fig_dir
+dir.create(OUT_DIR, showWarnings = FALSE, recursive = TRUE)
+
+## ---- Font: use Arial; if it is not installed (e.g. Linux), register Liberation Sans as "Arial" ----
+arial_available <- tryCatch({
+  path <- systemfonts::match_fonts("Arial")$path[1]
+  !is.na(path) && nzchar(path) && !grepl("[Ll]iberation", path)
+}, error = function(e) FALSE)
+
+if (!arial_available) {
+  liberation_candidates <- c(
+    "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
+    "/usr/share/fonts/liberation/LiberationSans-Regular.ttf",
+    "/usr/share/fonts/liberation-sans/LiberationSans-Regular.ttf"
+  )
+  liberation_dir <- dirname(liberation_candidates[file.exists(liberation_candidates)][1])
+  if (!is.na(liberation_dir) && dir.exists(liberation_dir)) {
+    cat("Real Arial not found -- registering Liberation Sans as 'Arial'.\n")
+    systemfonts::register_font(
+      name   = "Arial",
+      plain      = file.path(liberation_dir, "LiberationSans-Regular.ttf"),
+      bold       = file.path(liberation_dir, "LiberationSans-Bold.ttf"),
+      italic     = file.path(liberation_dir, "LiberationSans-Italic.ttf"),
+      bolditalic = file.path(liberation_dir, "LiberationSans-BoldItalic.ttf")
+    )
+  } else {
+    cat("Neither Arial nor Liberation Sans found -- family=\"Arial\" will fall back to the system default sans font.\n")
+  }
+} else {
+  cat("Using system Arial.\n")
+}
+
+## ---- Layout-only theme (grid lines / margins) shared by every size variant ----
+layout_theme <- theme(
+  panel.grid.major = element_blank(),
+  panel.grid.minor = element_blank(),
+  plot.margin = unit(c(0.3, 1, 0.7, 0), "cm")
+)
+
+## ---- Theme settings (custom Arial, size 12) ----
+my_theme <- layout_theme + theme(
+  plot.title = element_text(hjust = 0.5, size = FIG_TEXT_PT, face = "plain"),
+  axis.text = element_text(size = FIG_TEXT_PT, color = "black"),
+  text = element_text(size = FIG_TEXT_PT, family = "Arial")
+)
+
+## ---- Manuscript-composite text sizes ----
+BIGGER_TEXT_SIZE <- 16
+bigger_text_theme <- theme(
+  text = element_text(size = BIGGER_TEXT_SIZE),
+  axis.text = element_text(size = BIGGER_TEXT_SIZE, color = "black")
+)
+FIGS_TEXT_SIZE <- FIG_TEXT_PT   # 12 pt, the same as the other figures
+figS_bigger_theme <- theme(
+  text = element_text(size = FIGS_TEXT_SIZE),
+  axis.text = element_text(size = FIGS_TEXT_SIZE, color = "black"),
+  axis.ticks.length = unit(0.15, "cm"),
+  axis.ticks = element_line(linewidth = AXIS_LINEWIDTH, colour = "black"),
+  axis.line = element_line(linewidth = AXIS_LINEWIDTH, colour = "black")
+)
+GROUP_COLORS <- c("Survival" = "royalblue", "Mortality" = "orangered")
+GROUP_LEVELS <- c("Survival", "Mortality")
+
+## ---- Median-line helper (crossbar drawn at the group median) ----
+median_hat <- function(x) {
+  m <- median(x, na.rm = TRUE)
+  data.frame(y = m, ymin = m, ymax = m)
+}
+MEDIAN_LINE_WIDTH_FRACTION <- 1 / 3
+```
+
+
+## 4.2 Data: cell-type fractions and Wilcoxon/BH tests
+
+Builds `frac` (long-format fractions by sample, cell type and mortality group) and `wx`
+(Wilcoxon rank-sum and BH-adjusted p-value per cell type) from the CIBERSORTx download, and writes
+both as flat CSVs.
+
+
+```{r}
+## ---- Data ----
+
+# CIBERSORTx job on the mixture file. Save the download in input/ and put its name here.
+CIBERSORTX_FILE_NAME <- "CIBERSORTx_Job_Results_Kwok_sc_ref_mortality.csv"
+CIBERSORTX_FILE <- file.path(derivation_dir, CIBERSORTX_FILE_NAME)
+STAT_COLS <- c("P-value", "Correlation", "RMSE", "Pearson Correlation", "Absolute score (sig.score)")
+
+if (!file.exists(CIBERSORTX_FILE)) {
+  stop("CIBERSORTX_FILE not found: ", CIBERSORTX_FILE, "\n",
+       "Save the downloaded CIBERSORTx results CSV in input/ and set CIBERSORTX_FILE_NAME above to its name.")
+}
+
+cibersort_raw <- read_csv(CIBERSORTX_FILE, show_col_types = FALSE,
+                          col_types = cols(.default = col_guess(), Mixture = col_character()))
+
+stopifnot("Mixture" %in% names(cibersort_raw))
+cell_type_cols <- setdiff(names(cibersort_raw), c("Mixture", STAT_COLS))
+
+cibersort <- cibersort_raw %>%
+  dplyr::rename(sample_name = all_of("Mixture")) %>%
+  dplyr::select(sample_name, all_of(cell_type_cols))
+
+## Sample universe + mortality group
+SAMPLES_FILE <- file.path(IN_DIR, "host_cibersortx_mortality_samples.csv")
+if (!file.exists(SAMPLES_FILE)) {
+  stop("Sample list not found: ", SAMPLES_FILE, "\nRun Section 2 (mixture prep) first.")
+}
+meta <- read_csv(SAMPLES_FILE, show_col_types = FALSE,
+                 col_types = cols(.default = col_guess(),
+                                  sample_name = col_character(), subject_id = col_character())) %>%
+  transmute(sample_name, subject_id, sex, age, malnut_mod_sev, mort_inhosp) %>%
+  filter(!is.na(mort_inhosp)) %>%
+  mutate(mortality_group = factor(mort_inhosp, levels = c(0, 1), labels = GROUP_LEVELS))
+stopifnot(!anyDuplicated(meta$sample_name))
+
+ana_df <- cibersort %>% inner_join(meta, by = "sample_name")
+stopifnot(nrow(ana_df) == nrow(meta))   # every sample in the list must be in the CIBERSORTx results
+cat(sprintf("%d of %d CIBERSORTx samples matched to a mortality-annotated sample.\n",
+            nrow(ana_df), nrow(cibersort)))
+
+run_mortality_wilcox <- function(df, yvar, group_var = "mortality_group") {
+  lv <- levels(droplevels(df[[group_var]]))
+  if (length(lv) < 2) {
+    return(tibble(group1 = NA_character_, group2 = NA_character_, p_value = NA_real_))
+  }
+  wt <- tryCatch(wilcox.test(df[[yvar]] ~ df[[group_var]]), error = function(e) NULL)
+  tibble(group1 = "Survival", group2 = "Mortality",
+         p_value = if (is.null(wt)) NA_real_ else wt$p.value)
+}
+
+long_df <- ana_df %>%
+  pivot_longer(cols = all_of(cell_type_cols), names_to = "cell_type", values_to = "fraction")
+
+frac <- long_df %>%
+  dplyr::select(sample_name, mortality_group, cell_type, fraction) %>%
+  dplyr::mutate(mortality_group = factor(mortality_group, levels = GROUP_LEVELS))
+
+wx <- long_df %>%
+  group_by(cell_type) %>%
+  group_modify(~ run_mortality_wilcox(.x, "fraction")) %>%
+  ungroup() %>%
+  mutate(p_adj = p.adjust(p_value, method = "BH"))  # BH across these cell types
+
+## Also written out as CSVs (fractions and Wilcoxon results).
+write_csv(frac, file.path(IN_DIR, "host_cibersortx_neutrophil_states_fractions_by_mortality.csv"))
+write_csv(wx, file.path(IN_DIR, "host_cibersortx_neutrophil_states_mortality_wilcoxon.csv"))
+
+n_tab <- frac %>% dplyr::distinct(sample_name, mortality_group) %>% dplyr::count(mortality_group)
+n_surv <- n_tab$n[n_tab$mortality_group == "Survival"]
+n_dead <- n_tab$n[n_tab$mortality_group == "Mortality"]
+cat(sprintf("Survival n=%d, Mortality n=%d\n", n_surv, n_dead))
+
+```
+
+
+## 4.3 Violin bandwidth / width / dodge parameters
+
+Fixed kernel-density bandwidths (set per cell-type abundance tier) and violin width/dodge spacing.
+These affect only how the violins look, not the statistics.
+
+
+```{r}
+VIOLIN_BW_HIGH         <- 0.03   # high-abundance neutrophil states
+VIOLIN_BW_INTERMEDIATE <- 0.02   # intermediate-abundance cell types (tier set per cell type in other_map, 4.6)
+VIOLIN_BW_LOW          <- 0.01   # low-abundance cell types
+VIOLIN_WIDTH       <- 0.5        # violin width
+VIOLIN_DODGE_WIDTH <- 0.6        # spacing between the Survival/Mortality violins (also used for the jittered points)
+```
+
+
+## 4.4 Panel-builder functions
+
+`build_panel_linear()` (single vertical panel, one shared bw), `build_panel_linear_multibw()`
+(single vertical panel, per-cell-type bandwidth, used for the main
+figure's left plot), and `build_panel_horizontal_multibw()` (horizontal
+panel, per-cell-type bandwidth, used for the supplementary figure).
+
+
+```{r}
+## ---- Multi-cell-type violin panel (linear scale, one bandwidth for the whole panel) ----
+## Dodged Survival/Mortality violins, jittered points, median bar and a padj bracket above each pair.
+## bw is required; breaks sets explicit y ticks; violin_width / dodge_width default to the VIOLIN_* values.
+build_panel_linear <- function(cell_map, bw, title = NULL, y_limit = NULL, y_axis_title = TRUE, breaks = waiver(),
+                                violin_width = VIOLIN_WIDTH, dodge_width = VIOLIN_DODGE_WIDTH) {
+  d <- frac %>%
+    dplyr::filter(cell_type %in% cell_map$cell_type) %>%
+    dplyr::mutate(cell_label = factor(cell_type, levels = cell_map$cell_type, labels = cell_map$label))
+
+  if (is.null(y_limit)) {
+    y_limit <- max(d$fraction, na.rm = TRUE) * 1.35
+  }
+
+  ann <- d %>%
+    dplyr::group_by(cell_label) %>%
+    dplyr::summarise(ymax_cell = max(fraction, na.rm = TRUE), .groups = "drop") %>%
+    dplyr::mutate(xi = as.numeric(cell_label)) %>%
+    dplyr::left_join(
+      wx %>% dplyr::select(cell_type, p_adj) %>%
+        dplyr::mutate(cell_label = factor(cell_type, levels = cell_map$cell_type, labels = cell_map$label)),
+      by = "cell_label"
+    ) %>%
+    dplyr::mutate(
+      ## Clamped so the P-value label stays inside y_limit (labels above the hard axis limit are dropped).
+      text_y    = pmin(ymax_cell + 0.08 * y_limit, y_limit * 0.97),
+      ptxt      = ifelse(p_adj < 0.001, "P[adj]~'< 0.001'", sprintf("P[adj]~'= %.3f'", p_adj)),
+      is_sig    = !is.na(p_adj) & p_adj < 0.05
+    ) %>%
+    dplyr::filter(is_sig)
+
+  p <- ggplot(d, aes(x = cell_label, y = fraction, color = mortality_group)) +
+    geom_violin(fill = "white", trim = TRUE, linewidth = BOX_LINEWIDTH, width = violin_width, bw = bw,
+                position = position_dodge(width = dodge_width)) +
+    ggbeeswarm::geom_quasirandom(dodge.width = dodge_width, width = 0.12, size = 0.85) +
+    ## Median line is drawn after (on top of) the points so it stays visible.
+    stat_summary(aes(group = mortality_group), fun.data = median_hat, geom = "crossbar",
+                 position = position_dodge(width = dodge_width),
+                 width = violin_width * MEDIAN_LINE_WIDTH_FRACTION, color = "black", linewidth = BOX_LINEWIDTH, fatten = 1) +
+    geom_text(data = ann, inherit.aes = FALSE, aes(x = xi, y = text_y, label = ptxt),
+              size = FIG_TEXT_PT / .pt, family = "Arial", parse = TRUE)
+
+  extra_theme <- theme(
+    legend.position = "right",
+    legend.direction = "vertical",
+    legend.text = element_text(size = FIG_TEXT_PT, family = "Arial"),
+    plot.title = if (is.null(title)) element_blank() else element_text(hjust = 0.5, size = FIG_TEXT_PT, family = "Arial", face = "plain"),
+    plot.margin = unit(c(0.3, 0.3, 0.7, 0.5), "cm")
+  )
+
+  p +
+    scale_color_manual(values = GROUP_COLORS, name = NULL) +
+    scale_y_continuous(limits = c(0, y_limit), breaks = breaks, expand = c(0, 0)) +
+    coord_cartesian(clip = "off") +   # lets the P value above the tallest violin extend past the top of the plot box instead of being cut off
+    labs(title = title, x = NULL, y = if (y_axis_title) "Estimated proportion" else NULL) +
+    theme_classic() +
+    layout_theme +
+    my_theme +
+    extra_theme
+}
+
+## ---- Vertical violin panel with per-cell-type bandwidth (bw column in cell_map) ----
+## Same as build_panel_linear except each distinct bw gets its own geom_violin; used for the main figure's left plot.
+build_panel_linear_multibw <- function(cell_map, title = NULL, y_limit = NULL, y_axis_title = TRUE, breaks = waiver(),
+                                        violin_width = VIOLIN_WIDTH, dodge_width = VIOLIN_DODGE_WIDTH) {
+  d <- frac %>%
+    dplyr::filter(cell_type %in% cell_map$cell_type) %>%
+    dplyr::left_join(cell_map, by = "cell_type") %>%
+    dplyr::mutate(cell_label = factor(cell_type, levels = cell_map$cell_type, labels = cell_map$label))
+
+  if (is.null(y_limit)) {
+    y_limit <- max(d$fraction, na.rm = TRUE) * 1.35
+  }
+
+  ann <- d %>%
+    dplyr::group_by(cell_label) %>%
+    dplyr::summarise(ymax_cell = max(fraction, na.rm = TRUE), .groups = "drop") %>%
+    dplyr::mutate(xi = as.numeric(cell_label)) %>%
+    dplyr::left_join(
+      wx %>% dplyr::select(cell_type, p_adj) %>%
+        dplyr::mutate(cell_label = factor(cell_type, levels = cell_map$cell_type, labels = cell_map$label)),
+      by = "cell_label"
+    ) %>%
+    dplyr::mutate(
+      ## Clamped so the P-value label stays inside y_limit (labels above the hard axis limit are dropped).
+      text_y    = pmin(ymax_cell + 0.08 * y_limit, y_limit * 0.97),
+      ptxt      = ifelse(p_adj < 0.001, "P[adj]~'< 0.001'", sprintf("P[adj]~'= %.3f'", p_adj)),
+      is_sig    = !is.na(p_adj) & p_adj < 0.05
+    ) %>%
+    dplyr::filter(is_sig)
+
+  p <- ggplot(d, aes(x = cell_label, y = fraction, color = mortality_group))
+  for (b in sort(unique(cell_map$bw))) {
+    p <- p + geom_violin(
+      data = d %>% dplyr::filter(bw == b),
+      fill = "white", trim = TRUE, linewidth = BOX_LINEWIDTH, width = violin_width, bw = b,
+      position = position_dodge(width = dodge_width)
+    )
+  }
+  p <- p +
+    ggbeeswarm::geom_quasirandom(dodge.width = dodge_width, width = 0.12, size = 0.85) +
+    ## Median line drawn on top of the points.
+    stat_summary(aes(group = mortality_group), fun.data = median_hat, geom = "crossbar",
+                 position = position_dodge(width = dodge_width),
+                 width = violin_width * MEDIAN_LINE_WIDTH_FRACTION, color = "black", linewidth = BOX_LINEWIDTH, fatten = 1) +
+    geom_text(data = ann, inherit.aes = FALSE, aes(x = xi, y = text_y, label = ptxt),
+              size = FIG_TEXT_PT / .pt, family = "Arial", parse = TRUE)
+
+  extra_theme <- theme(
+    legend.position = "right",
+    legend.direction = "vertical",
+    legend.text = element_text(size = FIG_TEXT_PT, family = "Arial"),
+    plot.title = if (is.null(title)) element_blank() else element_text(hjust = 0.5, size = FIG_TEXT_PT, family = "Arial", face = "plain"),
+    plot.margin = unit(c(0.3, 0.3, 0.7, 0.5), "cm")
+  )
+
+  p +
+    scale_color_manual(values = GROUP_COLORS, name = NULL) +
+    scale_x_discrete(limits = cell_map$label) +
+    scale_y_continuous(limits = c(0, y_limit), breaks = breaks, expand = c(0, 0)) +
+    coord_cartesian(clip = "off") +   # lets the P value above the tallest violin extend past the top of the plot box instead of being cut off
+    labs(title = title, x = NULL, y = if (y_axis_title) "Estimated proportion" else NULL) +
+    theme_classic() +
+    layout_theme +
+    my_theme +
+    extra_theme
+}
+
+## ---- Horizontal violin panel with per-cell-type bandwidth (supplementary figure) ----
+build_panel_horizontal_multibw <- function(cell_map, x_limit, x_breaks = waiver()) {
+  rev_types  <- rev(cell_map$cell_type)
+  rev_labels <- rev(cell_map$label)
+
+  d <- frac %>%
+    dplyr::filter(cell_type %in% cell_map$cell_type) %>%
+    dplyr::left_join(cell_map, by = "cell_type") %>%
+    dplyr::mutate(cell_label = factor(cell_type, levels = rev_types, labels = rev_labels),
+                  dodge_group = factor(mortality_group, levels = rev(GROUP_LEVELS)))
+
+  ann <- d %>%
+    dplyr::group_by(cell_label) %>%
+    dplyr::summarise(xmax_cell = max(fraction, na.rm = TRUE), .groups = "drop") %>%
+    dplyr::mutate(yi = as.numeric(cell_label)) %>%
+    dplyr::left_join(
+      wx %>% dplyr::select(cell_type, p_adj) %>%
+        dplyr::mutate(cell_label = factor(cell_type, levels = rev_types, labels = rev_labels)),
+      by = "cell_label"
+    ) %>%
+    dplyr::mutate(
+      text_x = x_limit * 0.865,  # P labels start just past the longest violin (IL1R2+ ends at ~0.42)
+      ptxt   = ifelse(p_adj < 0.001, "P[adj]~'< 0.001'", sprintf("P[adj]~'= %.3f'", p_adj)),
+      is_sig = !is.na(p_adj) & p_adj < 0.05
+    ) %>%
+    dplyr::filter(is_sig)
+
+  p <- ggplot(d, aes(x = cell_label, y = fraction, color = mortality_group,
+                      group = interaction(cell_label, dodge_group)))
+  for (b in sort(unique(cell_map$bw))) {
+    p <- p + geom_violin(
+      data = d %>% dplyr::filter(bw == b),
+      fill = "white", trim = TRUE, linewidth = 0.6, width = VIOLIN_WIDTH, bw = b,
+      position = position_dodge(width = VIOLIN_DODGE_WIDTH)
+    )
+  }
+  p <- p +
+    ggbeeswarm::geom_quasirandom(dodge.width = VIOLIN_DODGE_WIDTH, width = 0.12, size = 0.5) +
+    ## Median line drawn on top of the points.
+    stat_summary(fun.data = median_hat, geom = "crossbar", position = position_dodge(width = VIOLIN_DODGE_WIDTH),
+                 width = VIOLIN_WIDTH * MEDIAN_LINE_WIDTH_FRACTION, color = "black", linewidth = 1.1, fatten = 1) +
+    geom_text(data = ann, inherit.aes = FALSE, aes(x = yi, y = text_x, label = ptxt),
+              size = FIG_TEXT_PT / .pt, family = "Arial", hjust = 0, parse = TRUE)
+
+  extra_theme <- theme(
+    ## legend on top, in the blank band above the first row (does not move the rows)
+    legend.position = "inside",
+    legend.position.inside = c(0.35, 1.01),
+    legend.justification.inside = c(0.5, 0),
+    legend.direction = "horizontal",
+    legend.text = element_text(size = FIG_TEXT_PT, family = "Arial"),
+    plot.title = element_blank(),
+    ## Right margin of 2.4 cm so the P labels and the last x tick label ("0.5") are not clipped at the panel edge.
+    plot.margin = unit(c(0.3, 2.4, 0.3, 0), "cm")   # room for the P labels
+  )
+
+  p +
+    scale_color_manual(values = GROUP_COLORS, name = NULL) +
+    scale_x_discrete(limits = rev_labels) +
+    ## Small expansion past the last break so its tick label is not centred on the panel boundary;
+    ## none on the low end so the violins start flush at x = 0.
+    ## axis ends at 1.03 x x_limit (no expansion) so the P labels, placed at that end, are inside the scale limits
+    scale_y_continuous(limits = c(0, x_limit * 1.03), breaks = x_breaks, expand = expansion(0)) +
+    coord_flip(clip = "off") +
+    labs(x = NULL, y = "Estimated proportion") +
+    theme_classic() +
+    layout_theme +
+    my_theme +
+    extra_theme
+}
+
+```
+
+
+## 4.5 Main figure: 10 cell types, two side-by-side panels
+
+
+```{r}
+## =============================================================================
+## MAIN FIGURE: 10 cell types in two side-by-side linear-scale panels.
+##   Left  (main_map_a; per-cell-type bw; y-axis 0-0.5): IL1R2+ immature neutrophils, MPO+ immature
+##         neutrophils/progenitors, Cycling neutrophil progenitors, Mature neutrophils, S100A8/9-hi neutrophils.
+##   Right (main_map_b; bw = VIOLIN_BW_LOW; y-axis auto-scaled): CD8 T cells, Plasmablasts, Cycling TNK,
+##         NK cells, Non-classical monocytes.
+## PADI4+ immature and Degranulating neutrophils appear only in the supplementary figure.
+## =============================================================================
+main_map_a <- tribble(
+  ~cell_type,                                    ~label,                                   ~bw,
+  "IL1R2  immature neutrophils",                  "IL1R2+\nimmature\nneutrophils",         0.06,
+  "MPO  immature neutrophils or progenitors",     "MPO+\nimmature\nneutrophils/\nprogenitors", VIOLIN_BW_HIGH,
+  "Cycling neutrophil progenitors",               "Cycling\nneutrophil\nprogenitors",      VIOLIN_BW_HIGH,
+  "Mature neutrophils",                           "Mature\nneutrophils",                   VIOLIN_BW_HIGH,
+  "S100A8 9 hi neutrophils",                       "S100A8/9-hi\nneutrophils",              VIOLIN_BW_HIGH
+)
+main_map_b <- tribble(
+  ~cell_type,                ~label,
+  "CD8 T cells",             "CD8 T\ncells",
+  "Plasmablasts",            "Plasmablasts",
+  "Cycling TNK",             "Cycling\nTNK",
+  "NK cells",                "NK cells",
+  "Non classical monocytes", "Non-classical\nmonocytes"
+)
+main_map <- dplyr::bind_rows(main_map_a %>% dplyr::select(cell_type, label),
+                              main_map_b %>% dplyr::select(cell_type, label))
+stopifnot(all(main_map$cell_type %in% wx$cell_type))
+
+## Left-plot y-axis fixed 0-0.5 (breaks every 0.1), the same scale as in the supplementary figure
+## (IL1R2+ immature neutrophils max is 0.465). Left-plot bandwidth is per cell type: IL1R2+ 0.06, the others
+## VIOLIN_BW_HIGH. violin_width / dodge_width = 0.65 / 0.7.
+fig_main_panel_a <- build_panel_linear_multibw(
+  main_map_a, y_limit = 0.5, breaks = c(0, 0.1, 0.2, 0.3, 0.4, 0.5), y_axis_title = TRUE,
+  violin_width = 0.65, dodge_width = 0.7
+)
+fig_main_panel_b <- build_panel_linear(
+  main_map_b, bw = VIOLIN_BW_LOW, y_axis_title = FALSE,
+  violin_width = 0.65, dodge_width = 0.7
+)
+## One Survival / Mortality colour legend (collected from both panels), horizontal, at the top right, above the right-hand plot
+FIG1D_LEFT_SHIFT_IN <- 0.23   # panel D moved left by this much, so its y axis lines up with panels A and C of Fig 1
+fig_main <- (fig_main_panel_a +
+               guides(fill = "none", colour = "none", shape = "none", linetype = "none") +   # legend shown once, from the right-hand panel
+               theme(plot.margin = unit(c(5.5, 5.5, 5.5, 5.5), "pt") + unit(c(0, 0, 0, -FIG1D_LEFT_SHIFT_IN), "in")) |
+             fig_main_panel_b) +
+  patchwork::plot_layout(widths = c(nrow(main_map_a), nrow(main_map_b)), guides = "collect") &
+  theme(legend.position = "top", legend.direction = "horizontal", legend.justification = "right",
+        legend.margin = margin(0, 0, 2, 0), legend.box.margin = margin(0, 0, 0, 0)) &
+  bigger_text_theme
+
+## fig_main is exported below (section 4.7) as cibersortx_mortality_7celltypes_fig1D.png / .svg
+```
+
+
+## 4.6 Supplementary figure: all 23 cell types
+
+
+```{r}
+## =============================================================================
+## SUPPLEMENTARY FIGURE: all 23 raw Kwok cell types in one horizontal panel (y = cell type, x = estimated
+## proportion, fixed 0-0.5 axis, P-value labels to the right of significant rows). No title.
+## Bandwidth per cell type:
+##   0.06                     IL1R2+ immature neutrophils (non-survivor distribution is multi-modal; 0.06 gives
+##                            a continuous shape)
+##   VIOLIN_BW_HIGH (0.03)    MPO+/PADI4+ immature neutrophils, Cycling neutrophil progenitors, Mature,
+##                            S100A8/9-hi and Degranulating neutrophils
+##   VIOLIN_BW_INTERMEDIATE   Classical monocytes, HSPCs, Naive CD4 T cells, B cells, Platelets
+##   VIOLIN_BW_LOW (0.01)     all remaining cell types
+## =============================================================================
+other_map <- tribble(
+  ~cell_type,                                    ~label,                                   ~bw,
+  "IL1R2  immature neutrophils",                  "IL1R2+ immature neutrophils",           0.06,
+  "MPO  immature neutrophils or progenitors",     "MPO+ immature neutrophils/progenitors", VIOLIN_BW_HIGH,
+  "PADI4  immature neutrophils",                  "PADI4+ immature neutrophils",           VIOLIN_BW_HIGH,
+  "Cycling neutrophil progenitors",               "Cycling neutrophil progenitors",        VIOLIN_BW_HIGH,
+  "Mature neutrophils",                           "Mature neutrophils",                    VIOLIN_BW_HIGH,
+  "S100A8 9 hi neutrophils",                       "S100A8/9-hi neutrophils",               VIOLIN_BW_HIGH,
+  "Degranulating neutrophils",                    "Degranulating neutrophils",              VIOLIN_BW_HIGH,
+  "Classical monocytes",                          "Classical monocytes",                   VIOLIN_BW_INTERMEDIATE,
+  "cDCs",                                         "cDCs",                                  VIOLIN_BW_LOW,
+  "pDCs",                                         "pDCs",                                  VIOLIN_BW_LOW,
+  "HSPCs",                                        "HSPCs",                                 VIOLIN_BW_INTERMEDIATE,
+  "Naive CD4 T cells",                            "Naive CD4 T cells",                     VIOLIN_BW_INTERMEDIATE,
+  "Memory CD4 T cells",                           "Memory CD4 T cells",                    VIOLIN_BW_LOW,
+  "Naive CD8 T cells",                            "Naive CD8 T cells",                     VIOLIN_BW_LOW,
+  "B cells",                                      "B cells",                               VIOLIN_BW_INTERMEDIATE,
+  "Mast cells eosiniophils",                      "Mast cells/eosiniophils",               VIOLIN_BW_LOW,
+  "Eosinophils",                                  "Eosinophils",                           VIOLIN_BW_LOW,
+  "Platelets",                                    "Platelets",                             VIOLIN_BW_INTERMEDIATE,
+  "CD8 T cells",                                  "CD8 T cells",                           VIOLIN_BW_LOW,
+  "Plasmablasts",                                 "Plasmablasts",                          VIOLIN_BW_LOW,
+  "NK cells",                                     "NK cells",                              VIOLIN_BW_LOW,
+  "Cycling TNK",                                  "Cycling TNK",                           VIOLIN_BW_LOW,
+  "Non classical monocytes",                      "Non-classical monocytes",               VIOLIN_BW_LOW
+)
+stopifnot(nrow(other_map) == 23, all(other_map$cell_type %in% wx$cell_type))
+
+fig_other <- build_panel_horizontal_multibw(
+  other_map, x_limit = 0.5, x_breaks = c(0, 0.1, 0.2, 0.3, 0.4, 0.5)
+) & figS_bigger_theme
+## 0.6 in of empty space above the first row (SUPP2_TOP_IN): the statistics table puts its column headers there, so that
+## each table row lines up with its violin row when the two are placed side by side (Supp Fig 2)
+## Supp Fig 2 is drawn at 12 pt text (as the other figures). Violin panel 6.5 in wide; 23 rows of ~0.40 in.
+SUPP2_VIOLIN_W_IN <- 6.5   # was 7.5; the whole Supp Fig 2 is now 11 in wide (6.5 violins + 4.5 table) so it prints at about 7 pt when placed at 6.5 in
+SUPP2_TOP_IN      <- 0.6      # empty space above row 1 for the table's column headers
+SUPP2_HEIGHT_IN   <- 10.8
+fig_other <- fig_other + plot_annotation(theme = theme(plot.margin = margin(t = SUPP2_TOP_IN, unit = "in")))
+
+## Size 6.5 x 10.8 in: 23 rows with even spacing at 12 pt text.
+# ---- Supplement: CIBERSORTx cell types not shown in Figure 1D ----
+ggsave(file.path(OUT_DIR, "cibersortx_mortality_other_celltypes_suppfig2.png"),
+       plot = fig_other, device = ragg::agg_png, dpi = 600,
+       width = SUPP2_VIOLIN_W_IN, height = SUPP2_HEIGHT_IN)
+ggsave(file.path(OUT_DIR, "cibersortx_mortality_other_celltypes_suppfig2.svg"),
+       plot = fig_other, width = SUPP2_VIOLIN_W_IN, height = SUPP2_HEIGHT_IN)
+cat("Wrote cibersortx_mortality_other_celltypes_suppfig2.png / .svg\n")
+save_plot_object(fig_other, "suppfig2_violin")  # used by assemble_figures.Rmd
+```
+
+
+## 4.7 Main figure export (explicit axis styling, no legend)
+
+
+```{r}
+## =============================================================================
+## Main figure (cibersortx_mortality_7celltypes_fig1D): fig_main from 4.5 with
+## explicit axis line/tick styling (AXIS_LINEWIDTH, ticks 0.15 cm long) and the
+## Survival / Mortality legend kept (top right). "&" applies the theme to both panels
+## of the patchwork object.
+## =============================================================================
+axis_theme_v4 <- theme(
+  axis.line = element_line(linewidth = AXIS_LINEWIDTH, colour = "black"),
+  axis.ticks = element_line(linewidth = AXIS_LINEWIDTH, colour = "black"),
+  axis.ticks.length = unit(0.15, "cm")
+)
+
+fig_main_v4 <- fig_main & axis_theme_v4
+
+# ---- Figure 1D: CIBERSORTx cell-type proportions vs mortality ----
+# Standalone export with the 744 : 297 proportions, drawn at 12 in wide (like every other figure) so the 12 pt text, line widths and
+# points look the same as in the other figures
+FIG1D_W_IN <- 12; FIG1D_H_IN <- 12 * 297 / 744
+fig1D_12pt <- fig_main_v4 & theme(
+  text = element_text(size = FIG_TEXT_PT, family = "Arial"),
+  axis.text = element_text(size = FIG_TEXT_PT, colour = "black"),
+  axis.text.x = element_text(size = FIG_TEXT_PT, lineheight = 0.9),
+  axis.ticks.length = unit(2.75, "pt")
+)
+ggsave(file.path(OUT_DIR, "cibersortx_mortality_7celltypes_fig1D.png"),
+       plot = fig1D_12pt, device = ragg::agg_png, dpi = 600,
+       width = unit(FIG1D_W_IN, "in"), height = unit(FIG1D_H_IN, "in"))
+ggsave(file.path(OUT_DIR, "cibersortx_mortality_7celltypes_fig1D.svg"),
+       plot = fig1D_12pt, width = unit(FIG1D_W_IN, "in"), height = unit(FIG1D_H_IN, "in"))
+cat("Wrote cibersortx_mortality_7celltypes_fig1D.png / .svg\n")
+# 12 pt text (including the cell-type labels) and default axis/tick line widths, the same as Fig 1A and 1C
+save_plot_object(
+  fig_main_v4 & theme(
+    text = element_text(size = FIG_TEXT_PT, family = "Arial"),
+    axis.text = element_text(size = FIG_TEXT_PT, colour = "black"),
+    axis.text.x = element_text(size = FIG_TEXT_PT, lineheight = 0.9),
+    axis.line = element_line(linewidth = AXIS_LINEWIDTH, colour = "black"),
+    axis.ticks = element_line(linewidth = AXIS_LINEWIDTH, colour = "black"),
+    axis.ticks.length = unit(2.75, "pt")
+  ),
+  "fig1D")
+```
+
+
+## 4.8 Supplementary table: median proportions + p-values, all cell types
+
+
+```{r}
+## =============================================================================
+## SUPPLEMENTARY TABLE: median proportions + p-values, all Kwok cell types
+## =============================================================================
+med_tab <- frac %>%
+  dplyr::group_by(cell_type, mortality_group) %>%
+  dplyr::summarise(median_proportion = median(fraction), .groups = "drop") %>%
+  tidyr::pivot_wider(names_from = mortality_group, values_from = median_proportion,
+              names_glue = "median_proportion_{mortality_group}")
+
+table_supp <- wx %>%
+  dplyr::select(cell_type, p_value, p_adj) %>%
+  dplyr::left_join(med_tab, by = "cell_type") %>%
+  dplyr::transmute(
+    `Cell type (Kwok et al. annotation)` = cell_type,
+    `Median proportion, Survival` = `median_proportion_Survival`,
+    `Median proportion, Mortality` = `median_proportion_Mortality`,
+    `Wilcoxon p-value` = p_value,
+    `BH-adjusted p-value` = p_adj
+  ) %>%
+  dplyr::arrange(`BH-adjusted p-value`)
+
+write_csv(table_supp, file.path(cibersortx_dir, "TableS_cibersortx_mortality_all_celltypes.csv"))
+
+wb <- createWorkbook()
+addWorksheet(wb, "All cell types (Kwok)")
+writeData(wb, 1, table_supp)
+freezePane(wb, 1, firstRow = TRUE)
+setColWidths(wb, 1, cols = 1:5, widths = c(42, 22, 24, 16, 18))
+sig_style <- createStyle(textDecoration = "bold")
+sig_rows <- which(table_supp$`BH-adjusted p-value` < 0.05) + 1
+addStyle(wb, 1, style = sig_style, rows = sig_rows, cols = 1:5, gridExpand = TRUE)
+saveWorkbook(wb, file.path(cibersortx_dir, "TableS_cibersortx_mortality_all_celltypes.xlsx"), overwrite = TRUE)
+cat("Wrote TableS_cibersortx_mortality_all_celltypes.csv / .xlsx\n")
+
+cat("\nDone. Outputs in:", OUT_DIR, "\n")
+```
+
+
+# 5. Supplementary table as a publication-style figure
+
+Renders `TableS_cibersortx_mortality_all_celltypes.csv` (written in Section 4.8) as a PDF table figure.
+Depends on Section 4 having run first.
+
+
+```{r}
+## ---------------------------------------------------------------------------
+## Table S rendered as a publication-style table figure (PDF).
+## Input : TableS_cibersortx_mortality_all_celltypes.csv (cell type, median proportion per group,
+##         Wilcoxon p-value, BH-adjusted p-value)
+## Output: TableS_cibersortx_mortality_all_celltypes.pdf
+## Plain ggplot2 (geom_text + geom_segment): bold headers, rules above/below the header and under the last
+## row, no vertical gridlines, right-aligned numeric columns.
+## ---------------------------------------------------------------------------
+
+IN_DIR  <- cibersortx_dir  # TableS csv is written here above
+OUT_DIR <- cibersortx_fig_dir
+dir.create(OUT_DIR, showWarnings = FALSE, recursive = TRUE)
+
+## Text size 12 pt, the same as the other figures.
+TABLE_TEXT_SIZE <- FIG_TEXT_PT
+TABLE_SHOW_CELLTYPE <- FALSE  # FALSE drops the cell-type column (names are already beside the violins): narrower figure, bigger text on the page
+
+## Fonts: the Arial / Liberation Sans setup from Section 4.1 is reused (run Section 4 first).
+
+## ---- Cell-type names, labels and row order: taken from other_map (section 4.6), so the table rows line up
+## row-for-row with the violin rows of Supp Fig 2 and the two cannot drift apart. The TableS csv/xlsx stay sorted by
+## BH-adjusted p-value. ----
+label_map <- setNames(other_map$label, other_map$cell_type)
+cell_type_order <- other_map$cell_type
+
+## ---- Load + format ----
+tab <- read_csv(file.path(IN_DIR, "TableS_cibersortx_mortality_all_celltypes.csv"),
+                 show_col_types = FALSE) %>%
+  dplyr::rename(cell_type = 1, med_survived = 2, med_nonsurvived = 3,
+                p_raw = 4, p_adj = 5) %>%
+  dplyr::filter(!is.na(cell_type)) %>%
+  dplyr::mutate(cell_type = factor(cell_type, levels = cell_type_order)) %>%
+  dplyr::arrange(cell_type) %>%
+  dplyr::mutate(cell_type = as.character(cell_type))
+
+stopifnot(!anyNA(tab$cell_type), nrow(tab) == length(cell_type_order))
+
+fmt_p <- function(p) {
+  ifelse(p < 0.001, formatC(p, format = "e", digits = 2), formatC(p, format = "f", digits = 3))
+}
+
+tab_fmt <- tab %>%
+  dplyr::mutate(
+    label   = dplyr::if_else(cell_type %in% names(label_map), label_map[cell_type], cell_type),
+    surv    = formatC(med_survived,    format = "f", digits = 3),
+    nonsurv = formatC(med_nonsurvived, format = "f", digits = 3),
+    p_raw_f = fmt_p(p_raw),
+    p_adj_f = fmt_p(p_adj)
+  )
+
+n_row <- nrow(tab_fmt)
+
+## ---- Layout in inches from the top, matched to the violin panel of Supp Fig 2 (same canvas height, same
+## row spacing, first row centre at 0.972 in from the top) so each table row sits beside its violin ----
+TABLE_HEIGHT_IN <- SUPP2_HEIGHT_IN
+## measured from the rendered figure so the table rows sit exactly beside the violin rows
+ROW_PITCH_IN    <- 0.4073
+FIRST_ROW_IN    <- 0.972
+## x positions in inches (right edges of the numeric columns); gaps fit the two-line 12 pt headers.
+if (TABLE_SHOW_CELLTYPE) {
+  col_x <- c(cell_type = 0.00, surv = 3.75, nonsurv = 5.55, p_raw = 6.50, p_adj = 7.75)
+} else {
+  col_x <- c(cell_type = NA, surv = 0.95, nonsurv = 1.95, p_raw = 2.95, p_adj = 4.20)   # tight columns for the 11 in Supp Fig 2
+}
+y_header <- TABLE_HEIGHT_IN - 0.33
+y_data   <- TABLE_HEIGHT_IN - (FIRST_ROW_IN + (seq_len(n_row) - 1) * ROW_PITCH_IN)
+
+header_df <- tibble::tibble(
+  x = unname(col_x),
+  y = y_header,
+  label = c("Cell type", "Median,\nSurvival", "Median,\nMortality",
+            "Wilcoxon\np-value", "BH-adjusted\np-value"),
+  hjust = c(0, 1, 1, 1, 1)
+)
+
+data_df <- tibble::tibble(
+  y = rep(y_data, times = 5),
+  x = rep(unname(col_x), each = n_row),
+  label = c(tab_fmt$label, tab_fmt$surv, tab_fmt$nonsurv, tab_fmt$p_raw_f, tab_fmt$p_adj_f),
+  hjust = rep(c(0, 1, 1, 1, 1), each = n_row)
+)
+if (!TABLE_SHOW_CELLTYPE) {
+  header_df <- header_df[-1, ]
+  data_df   <- data_df[-seq_len(n_row), ]
+}
+
+rule_top    <- TABLE_HEIGHT_IN - 0.05
+rule_header <- TABLE_HEIGHT_IN - 0.62
+rule_bottom <- min(y_data) - 0.25
+
+x_min <- -0.02
+x_max <- max(col_x, na.rm = TRUE) + 0.03
+
+## The three horizontal rules are given as a data frame, so the saved plot object carries its own numbers
+## and can be drawn in any session (it does not look up x_min, rule_top ... by name)
+rules_df <- data.frame(x = x_min, xend = x_max, y = c(rule_top, rule_header, rule_bottom))
+fig <- ggplot() +
+  geom_segment(data = rules_df[1, ], aes(x = x, xend = xend, y = y, yend = y), linewidth = 0.9) +
+  geom_segment(data = rules_df[2, ], aes(x = x, xend = xend, y = y, yend = y), linewidth = 0.5) +
+  geom_segment(data = rules_df[3, ], aes(x = x, xend = xend, y = y, yend = y), linewidth = 0.9) +
+  geom_text(data = header_df, aes(x = x, y = y, label = label, hjust = hjust),
+            size = TABLE_TEXT_SIZE / .pt, family = "Arial", fontface = "bold", lineheight = 0.9, vjust = 0.3) +
+  geom_text(data = data_df, aes(x = x, y = y, label = label, hjust = hjust),
+            size = TABLE_TEXT_SIZE / .pt, family = "Arial") +
+  scale_x_continuous(limits = c(x_min, x_max), expand = c(0, 0)) +
+  scale_y_continuous(limits = c(0, TABLE_HEIGHT_IN), expand = c(0, 0)) +
+  theme_void() +
+  theme(plot.margin = unit(c(0, 0.4, 0, 0.1), "cm"),
+        text = element_text(family = "Arial"))
+
+## ---- Height 10.8 in (SUPP2_HEIGHT_IN), the same as cibersortx_mortality_other_celltypes_suppfig2 (see layout above), so the table sits beside it row for row;
+## the width follows the column positions (about 4.4 in without the cell-type column; wider when TABLE_SHOW_CELLTYPE is TRUE). ----
+TABLE_WIDTH_IN  <- (x_max - x_min) + (0.1 + 0.4) / 2.54   # 1 x-unit = 1 inch
+ggsave(file.path(OUT_DIR, "TableS_cibersortx_mortality_all_celltypes.pdf"),
+       plot = fig, device = cairo_pdf, width = TABLE_WIDTH_IN, height = TABLE_HEIGHT_IN)
+cat(sprintf("Wrote TableS_cibersortx_mortality_all_celltypes.pdf (%d rows)\n", n_row))
+save_plot_object(fig, "suppfig2_table")  # used by assemble_figures.Rmd
+```

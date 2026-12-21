@@ -1,0 +1,368 @@
+---
+title: "Mortality analysis in EARLI"
+output: html_document
+---
+
+This script (step 8) tests mortality in the adult EARLI sepsis cohort. It reads the three EARLI input files, which are not distributed with this repository, keeps the 2019-batch patients with a positive blood or other culture adjudication, fits a voom-limma model for death adjusted for age and gender, runs Reactome GSEA on the moderated t statistics, writes `GSEA_earli.csv`, and draws Fig 5D (Supp. Data 10). If the input files are missing, the script stops after the check below.
+
+## Load packages
+
+```{r}
+library(tidyverse)
+library(patchwork)
+
+library(limma)
+
+which_script <- "EARLI_data.Rmd"
+source("cohort_setup.R")  # defines the data, results and figures folders, the figure text sizes and save_plot_object()
+```
+
+The EARLI counts and metadata are not distributed with this repository. If the input files are
+missing, this step stops here and leaves the EARLI-derived results that are already in `output/results/`
+(`GSEA_earli.csv`, `output/results/source_data/gsea_plot_earli_*`, `output/results/plot_objects/fig5D.rds`) untouched, so
+step 9 can still assemble Fig 5.
+
+```{r}
+earli_dir <- file.path(data_dir, "EARLI_host_counts")
+earli_files <- file.path(earli_dir, c("earli_rnaseqmetadata.csv", "EARLI_2019.csv", "EARLI_2025.csv"))
+if (!all(file.exists(earli_files))) {
+  message(
+    "\nSTEP 8 SKIPPED: the EARLI input files were not found in ", earli_dir, ":\n  ",
+    paste(basename(earli_files)[!file.exists(earli_files)], collapse = ", "),
+    "\nThe EARLI counts and metadata are not distributed with this repository. ",
+    "The EARLI-derived results (Fig 5D, Supp. Data 10) are provided in output/results/ and output/results/source_data/. ",
+    "To re-run this step, place the three files in input/EARLI_host_counts/."
+  )
+  # knitted (run_fresh_check.R or Knit): leave this step cleanly; run chunk by chunk: stop here with a clear message
+  knitting <- !is.null(knitr::opts_knit$get("rmarkdown.pandoc.to")) || !is.null(tryCatch(knitr::current_input(), error = function(e) NULL))
+  if (knitting) {
+    knitr::knit_exit()
+  } else {
+    stop("EARLI input files not released with this repository: place ", paste(basename(earli_files), collapse = ", "),
+         " in input/EARLI_host_counts/ to run this step.", call. = FALSE)
+  }
+}
+```
+
+Helper to export the data behind each figure panel (source data). Writes one CSV
+per panel to `output/results/source_data/`.
+
+```{r}
+save_source_data <- function(p, name, out_dir = NULL) {
+  if (is.null(out_dir)) out_dir <- file.path(results_dir, "source_data")
+  dir.create(out_dir, recursive = TRUE, showWarnings = FALSE)
+  # patchwork: earlier panels are stored in p$patches$plots, the last one is p
+  panels <- c(p$patches$plots, list(p))
+  for (i in seq_along(panels)) {
+    pl <- panels[[i]]
+    # one csv per panel: the plot's own data; only if the plot has none, fall back to layer data
+    dfs <- list(pl$data)
+    if (!(is.data.frame(dfs[[1]]) && nrow(dfs[[1]]) > 0)) {
+      dfs <- lapply(pl$layers, function(l) l$data)
+    }
+    dfs <- dfs[vapply(dfs, function(d) is.data.frame(d) && nrow(d) > 0, logical(1))]
+    dfs <- dfs[!duplicated(dfs)]
+    for (k in seq_along(dfs)) {
+      d <- as.data.frame(dfs[[k]])
+      d[] <- lapply(d, function(x) {
+        if (is.list(x)) vapply(x, function(v) paste(v, collapse = " "), "") else x
+      })
+      if (is.character(attr(d, "row.names"))) d <- cbind(row_id = rownames(d), d)
+      fn <- sprintf("%s_panel%d%s.csv", name, i, if (k > 1) paste0("_", k) else "")
+      write.csv(d, file.path(out_dir, fn), row.names = FALSE)
+    }
+  }
+  invisible(NULL)
+}
+```
+
+Specify ggplot2 theme
+
+```{r}
+# General theme
+my_theme <- theme(
+  plot.title = element_text(hjust = 0.5, size=FIG_TEXT_PT, face="plain"),
+  axis.text = element_text(size=FIG_TEXT_PT, color="black"),
+  text = element_text(size=FIG_TEXT_PT, family="Arial"),
+  panel.grid.major = element_blank(),
+  panel.grid.minor = element_blank(),
+  plot.margin = unit(c(0.3,1,0.7,0), "cm")
+)
+```
+
+Software information
+
+```{r}
+sessionInfo()
+```
+
+## Import data
+
+### Metadata
+
+Master metadata file
+
+```{r}
+metadata <- read.csv(
+  file.path(
+    earli_dir, "earli_rnaseqmetadata.csv"
+  ),
+  fileEncoding="UTF-8-BOM"  # the file starts with a byte-order mark
+)
+
+metadata <- metadata %>%
+  mutate(across(c(barcode, earlistudyid), as.character))
+
+print(head(metadata))
+```
+
+### Gene count data
+
+2019 batch
+
+```{r}
+counts_1 <- read.csv(
+  file.path(
+    earli_dir, "EARLI_2019.csv"
+  ),
+  row.names=1,
+  check.names=FALSE
+)
+```
+
+2025 batch
+
+```{r}
+counts_2 <- read.csv(
+  file.path(
+    earli_dir, "EARLI_2025.csv"
+  ),
+  row.names=1,
+  check.names=FALSE
+)
+```
+
+### Reactome pathways
+
+```{r message=FALSE, warning=FALSE}
+reactome <- msigdbr::msigdbr(
+  species = "Homo sapiens",
+  collection = "C2",
+  subcollection = "CP:REACTOME"
+)
+reactome_list <- split(x = reactome$ensembl_gene, f = reactome$gs_name)
+```
+
+## Sample processing
+
+Keep the patients with a 1_Sepsis+BldCx+ or 2_Sepsis+OtherCx+ adjudication only (`sepsis_cat_chaz`)
+
+```{r}
+metadata %>%
+  dplyr::count(sepsis_cat_chaz) %>%
+  print()
+
+metadata <- metadata %>%
+  filter(sepsis_cat_chaz %in% c("1_Sepsis+BldCx+", "2_Sepsis+OtherCx+")) %>%
+  mutate(death = if_else(exit_reason=="Death", "1", "0"))
+
+metadata %>%
+  dplyr::count(sepsis_cat_chaz, death) %>%
+  print()
+```
+
+Only retain samples with at least 1e6 total counts.
+
+```{r}
+counts_1 <- counts_1 %>%
+  dplyr::select(-gene_name)
+counts_2 <- counts_2 %>%
+  dplyr::select(-gene_name)
+
+print("--- Before filtering ---")
+print(dim(counts_1))
+print(dim(counts_2))
+
+counts_1 <- counts_1[, colSums(counts_1, na.rm=TRUE)>=1e6]
+counts_2 <- counts_2[, colSums(counts_2, na.rm=TRUE)>=1e6]
+
+print("--- After filtering ---")
+print(dim(counts_1))
+print(dim(counts_2))
+```
+
+Annotate batch. Since we rely on the 5-group sepsis adjudication, we will be limited to 2019 samples
+
+```{r}
+metadata <- metadata %>%
+  mutate(
+    batch = case_when(
+      sample_name %in% colnames(counts_1) ~ "2019",
+      sample_name %in% colnames(counts_2) ~ "2025",
+      .default = NA
+    )
+  )
+
+metadata %>%
+  dplyr::count(batch) %>%
+  print()
+```
+
+There should be 0 water samples left.
+
+```{r}
+metadata %>%
+  filter(grepl("water", sample_name, ignore.case=TRUE)) %>%
+  print()
+```
+
+Remove the NA samples in the metadata data frame.
+
+```{r}
+metadata <- metadata %>%
+  filter(!is.na(batch))
+stopifnot(nrow(metadata) == 129)   # Fig 5D: EARLI adult sepsis cohort, n = 129
+```
+
+Filter 2019 counts table
+
+```{r}
+counts_1 <- counts_1[, metadata$sample_name]
+```
+
+## Mortality
+
+```{r}
+metadata %>%
+  dplyr::count(batch, death) %>%
+  print()
+```
+
+### DE
+
+Adjust for age and gender
+
+```{r}
+keep <- rowSums(edgeR::cpm(counts_1, log=FALSE)>=2) >= (0.2*ncol(counts_1))
+print(sum(keep))
+
+stopifnot(all(colnames(counts_1) == metadata$sample_name))
+
+design <- model.matrix(
+  ~ death + age + gender,
+  data = metadata
+)
+
+vwts <- voom(
+  counts_1[keep,],
+  design    = design,
+  normalize = "quantile",
+  plot      = TRUE
+)
+vfit <- lmFit(vwts)
+vfit <- eBayes(vfit)
+de_res_death <- topTable(
+  vfit,
+  coef    = "death1",
+  sort.by = "none",
+  number  = Inf
+)
+```
+
+Count the number of significant genes
+
+```{r}
+print(sum(de_res_death$adj.P.Val<0.05))
+```
+
+### GSEA
+
+```{r}
+# Gene rank
+gene_ranks <- de_res_death$t
+names(gene_ranks) <- rownames(de_res_death)
+gene_ranks <- sort(gene_ranks, decreasing=TRUE)
+
+set.seed(0)
+gsea_res_death <- fgsea::fgseaMultilevel(
+  pathways = reactome_list,
+  stats = gene_ranks,
+  minSize = 15,
+  maxSize = 500,
+  nproc = 1
+)
+
+# Save the complete GSEA output (all pathways); leadingEdge is a list column, so collapse it
+gsea_res_death_out <- as.data.frame(gsea_res_death)
+gsea_res_death_out$leadingEdge <- vapply(gsea_res_death$leadingEdge, paste, character(1), collapse = " ")
+write.csv(
+  gsea_res_death_out,
+  file.path(results_dir, "GSEA_earli.csv"),
+  row.names = FALSE
+)
+```
+
+Plot
+
+```{r}
+df_to_plot <- gsea_res_death %>%
+  filter(
+    pathway %in%
+      c("REACTOME_INTERFERON_ALPHA_BETA_SIGNALING","REACTOME_INTERLEUKIN_4_AND_INTERLEUKIN_13_SIGNALING",
+        "REACTOME_NEUTROPHIL_DEGRANULATION","REACTOME_TOLL_LIKE_RECEPTOR_TLR1_TLR2_CASCADE",
+        "REACTOME_COMPLEMENT_CASCADE", "REACTOME_INTERFERON_GAMMA_SIGNALING",
+        "REACTOME_TCR_SIGNALING","REACTOME_SIGNALING_BY_THE_B_CELL_RECEPTOR_BCR",
+        "REACTOME_CLASS_I_MHC_MEDIATED_ANTIGEN_PROCESSING_PRESENTATION")
+  )
+
+p2 <- ggplot(data=df_to_plot, aes(x=NES, y=reorder(pathway, NES))) +
+  geom_col(aes(color=NES>0, fill=NES>0, alpha=padj<0.05), linewidth=0.5, width=0.7) +
+  geom_vline(xintercept=0) +
+  scale_x_continuous(
+    limits=c(-3,3), expand=c(0,0)
+  ) +
+  scale_color_manual(
+    values=c("TRUE"="orangered", "FALSE"="royalblue")
+  ) +
+  scale_fill_manual(
+    values=c("TRUE"="orangered", "FALSE"="royalblue")
+  ) +
+  scale_alpha_manual(
+    values=c("TRUE"=1, "FALSE"=0)
+  ) +
+  labs(x="GSEA normalized\nenrichment score", y="") +
+  theme_bw() + my_theme +
+  theme(
+    panel.border = element_rect(linewidth=BORDER_LINEWIDTH, fill=NA, colour="black")
+  )
+print(p2)
+```
+
+Polished version (cleaned pathway names, hand-drawn legend; same style as Fig 1B and Fig 5C)
+
+```{r}
+source("gsea_plot_helpers.R")
+gsea_clean_earli <- plot_gsea_clean(gsea_res_death, "Adult EARLI cohort")
+print(gsea_clean_earli$panel)
+```
+
+Export plot
+
+```{r}
+# ---- Figure 5D: Reactome GSEA, mortality, EARLI adult sepsis cohort (n = 129); Supp. Data 10 ----
+ggsave(
+  file.path(figures_dir, "gsea_plot_earli_fig5D.svg"),
+  plot   = gsea_clean_earli$panel,
+  width  = unit(8, "in"),
+  height = unit(5, "in")
+)
+save_source_data(gsea_clean_earli$bar, "gsea_plot_earli_fig5D")
+save_plot_object(plot_gsea_clean(gsea_res_death, "Adult EARLI cohort", text_size = FIG_TEXT_PT, hollow_block = TRUE)$panel, "fig5D")  # 12 pt version for the complete figure
+# plain version with the full Reactome pathway names
+ggsave(
+  file.path(figures_dir, "gsea_plot_earli_full_pathway_names_fig5D.svg"),
+  plot   = p2,
+  width  = unit(10, "in"),
+  height = unit(3.3, "in")
+)
+```

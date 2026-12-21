@@ -1,12 +1,10 @@
 ---
 title: "Predicting mortality in PSFI cohort"
-output: html_notebook
-date: "2026-05-13"
+output: html_document
 ---
 
 # Mortality classifier
 
-I will test all genes, all proteins, microbial dominance index and OLAH.
 
 ```{r setup, include=FALSE}
 knitr::opts_chunk$set(echo = TRUE)
@@ -25,56 +23,16 @@ which_script <- "mortality_classifier.Rmd"
 Define paths
 
 ```{r}
-project_path <- "/Users/pdeosthale-bapat/Library/CloudStorage/Box-Box/MY_BOX/PSFI_project/PSFI_mortality/for_github"
-source("cohort_setup.R")  # 325-BASED RUN: results_dir / figures_dir -> analysis_325_batch1/, defines cohort_subjects
-
-# Where the exported result tables (predicted probabilities, DeLong's test
-# comparisons) get written -- separate from project_path, which is only for
-# reading the input data files.
-results_path <- results_dir
-```
-
-Helper to export the data behind each figure panel (source data). Writes one CSV
-per panel to `results_check/source_data/`.
-
-```{r}
-save_source_data <- function(p, name, out_dir = NULL) {
-  if (is.null(out_dir)) {
-    out_dir <- file.path(results_dir, "source_data")  # 325-BASED RUN: inside analysis_325_batch1/results
-  }
-  dir.create(out_dir, recursive = TRUE, showWarnings = FALSE)
-  # patchwork: earlier panels are stored in p$patches$plots, the last one is p
-  panels <- c(p$patches$plots, list(p))
-  for (i in seq_along(panels)) {
-    pl <- panels[[i]]
-    # one csv per panel: the plot's own data; only if the plot has none, fall back to layer data
-    dfs <- list(pl$data)
-    if (!(is.data.frame(dfs[[1]]) && nrow(dfs[[1]]) > 0)) {
-      dfs <- lapply(pl$layers, function(l) l$data)
-    }
-    dfs <- dfs[vapply(dfs, function(d) is.data.frame(d) && nrow(d) > 0, logical(1))]
-    dfs <- dfs[!duplicated(dfs)]
-    for (k in seq_along(dfs)) {
-      d <- as.data.frame(dfs[[k]])
-      d[] <- lapply(d, function(x) {
-        if (is.list(x)) vapply(x, function(v) paste(v, collapse = " "), "") else x
-      })
-      if (is.character(attr(d, "row.names"))) d <- cbind(row_id = rownames(d), d)
-      fn <- sprintf("%s_panel%d%s.csv", name, i, if (k > 1) paste0("_", k) else "")
-      write.csv(d, file.path(out_dir, fn), row.names = FALSE)
-    }
-  }
-  invisible(NULL)
-}
+source("cohort_setup.R")  # defines the paths (results_dir, figures_dir, data_dir, ...), the cohort lists and the figure settings
 ```
 
 ggplot theme
 
 ```{r}
 my_theme <- theme(
-  plot.title = element_text(hjust = 0.5, size=12, face="plain"),
-  axis.text = element_text(size=12, color="black"),
-  text = element_text(size=12, family="Arial"),
+  plot.title = element_text(hjust = 0.5, size=FIG_TEXT_PT, face="plain"),
+  axis.text = element_text(size=FIG_TEXT_PT, color="black"),
+  text = element_text(size=FIG_TEXT_PT, family="Arial"),
   panel.grid.major = element_blank(),
   panel.grid.minor = element_blank(),
   plot.margin = unit(c(0.3,1,0.7,0), "cm")
@@ -87,7 +45,7 @@ Gene counts
 
 ```{r}
 counts <- read.csv(
-  file.path(project_path, "out", "20250924_processed_counts_batch1.csv"),
+  file.path(derivation_dir,  "processed_counts_derivation.csv"),
   header=TRUE, row.names=1,
   check.names = FALSE
 )
@@ -95,14 +53,25 @@ print(dim(counts))
 print(counts[1:6,1:6])
 ```
 
-Protein data
+Protein and qSOFA data
 
 ```{r}
+# qSOFA is in input/metadata.csv and the ten raw plasma protein concentrations of the derivation patients are in
+# input/plasma_biomarkers_derivation.csv; keep the patients that have a biomarker record
+# (at least one protein concentration). A few patients have a qSOFA but no plasma biomarker sample ("No Biomarker A obtained"):
+# they are not part of this analysis, which needs genes, proteins and microbial features for every patient.
+protein_names <- c("il6", "il8", "ang2", "tnfr1", "proc", "il10", "il1ra", "icam1", "trem1", "rage")
 biomarkers <- read.csv(
-  file.path(project_path, "out", "20260313_clinical_protein_biomarkers.csv")
-)
-biomarkers <- biomarkers %>%
-  mutate(across(c(subject_id), as.character))
+  file.path(data_dir, "plasma_biomarkers_derivation.csv"),
+  colClasses = c(subject_id = "character")
+) %>%
+  filter(if_any(all_of(protein_names), ~ !is.na(.x))) %>%
+  left_join(
+    read.csv(file.path(data_dir, "metadata.csv"), colClasses = c(subject_id = "character")) %>%
+      dplyr::select(subject_id, qsofa),
+    by = "subject_id"
+  ) %>%
+  dplyr::select(subject_id, qsofa, all_of(protein_names))
 
 stopifnot(all(!duplicated(biomarkers$subject_id)))
 rownames(biomarkers) <- biomarkers$subject_id
@@ -114,7 +83,7 @@ Plasma DNA-seq microbial data
 
 ```{r}
 mngs <- read.csv(
-  file.path(results_dir, "20260324_bacteria_sdi_dominance_pathogen_mass.csv")
+  file.path(results_dir, "bacteria_sdi_dominance_pathogen_mass.csv")
 )
 mngs <- mngs %>%
   mutate(across(c(subject_id), as.character))
@@ -128,17 +97,15 @@ print(head(mngs))
 Metadata file
 
 ```{r}
-metadata <- read.csv(
-  file.path(project_path, "out", "20250924_processed_metadata_batch1.csv"),
-  header=TRUE, row.names=NULL
-)
+metadata <- get_clinical(counts_sample_ids(file.path(derivation_dir, "processed_counts_derivation.csv")))   # clinical data from input/metadata.csv
 
 metadata <- metadata %>%
   mutate(across(c(subject_id, case_control, death), as.character))
+note_controls_not_used(metadata, "metadata.csv (derivation samples)")
 
 # Keep case (sepsis) patients only
 metadata <- metadata %>%
-  filter(case_control == "1", subject_id %in% cohort_subjects)  # 325-BASED RUN: batch 1 RNA cases
+  filter(case_control == "1", subject_id %in% cohort_subjects)  # batch 1 RNA cases
 
 print(head(metadata))
 ```
@@ -159,7 +126,7 @@ Output: samples by genes
 my_vst <- function(
     counts_train, counts_test,
     coldata_train, coldata_test) {
-  
+
   # Train data gene normalization
   keep_train <- rowSums(edgeR::cpm(counts_train, log=FALSE)>=2) >= (0.2*ncol(counts_train))
   dds_train <- DESeqDataSetFromMatrix(
@@ -169,10 +136,10 @@ my_vst <- function(
   dds_train <- estimateSizeFactors(dds_train)
   dds_train <- estimateDispersions(dds_train)
   vsd_train <- vst(dds_train) %>%  # vst is faster than varianceStabilizingTransformation
-    assay %>% 
+    assay %>%
     round(., digits=2) %>%
     t()
-  
+
   # Test data gene normalization
   dds_test <- DESeqDataSetFromMatrix(
     countData = counts_test[keep_train,],
@@ -181,17 +148,17 @@ my_vst <- function(
   dds_test <- estimateSizeFactors(dds_test)
   dispersionFunction(dds_test) <- dispersionFunction(dds_train) # assign the dispersion function from the training data directly
   vsd_test <- vst(dds_test, blind=FALSE) %>%
-    assay %>% 
+    assay %>%
     round(., digits=2) %>%
     t()
-  
+
   return( list(vsd_train = vsd_train, vsd_test = vsd_test) )
 }
 ```
 
 ## Compare models with k-fold CV
 
-Keep cases only
+Check: cases only, and the number of survivors and deaths
 
 ```{r}
 print(table(metadata$case_control))
@@ -214,6 +181,7 @@ print(length(common_ids))
 
 metadata_multiomics <- metadata %>%
   filter(subject_id %in% common_ids)
+stopifnot(nrow(metadata_multiomics) == 308)   # the 308 patients used for Fig 4
 ```
 
 Count number of survival and mortality patients.
@@ -222,7 +190,7 @@ Count number of survival and mortality patients.
 print(table(metadata_multiomics$case_control, metadata_multiomics$death))
 ```
 
-Prepare 5-fold CV on batch 1 samples.
+Prepare 5-fold CV on the derivation cohort (batch 1).
 
 ```{r}
 set.seed(1)
@@ -230,7 +198,7 @@ folds <- metadata_multiomics %>%
   vfold_cv(v=5, strata=death)
 ```
 
-Compare 7 models:
+Compare 9 models:
 * Logistic regression on qSOFA.
 * LASSO on all genes.
 * LASSO on all proteins.
@@ -238,6 +206,8 @@ Compare 7 models:
 * Multiomics LASSO: genes + proteins + mNGS features.
 * Logistic regression on OLAH gene expression only.
 * Logistic regression on OLAH gene expression + dominance index.
+* Logistic regression on sTREM1 only.
+* Logistic regression on sTREM1 + dominance index.
 
 ### Out-of-fold probabilities
 
@@ -258,11 +228,11 @@ olah_id <- "ENSG00000152463"
 for (k in 1:length(folds$splits)) {
   train_folds <- rsample::analysis(folds$splits[[k]])
   test_fold <- rsample::assessment(folds$splits[[k]])
-  
+
   # Convert mortality to factor
   y_train <- factor(train_folds$death, levels=c("0","1"))
   y_test <- factor(test_fold$death, levels=c("0","1"))
-  
+
   # --- Logistic regression on qSOFA --- #
   lr_qsofa <- glm(
     y_train ~ x,
@@ -274,7 +244,7 @@ for (k in 1:length(folds$splits)) {
     newdata = data.frame(x = biomarkers[test_fold$subject_id, "qsofa"]),
     type    = "response"
   )
-  
+
   # --- LASSO on all genes --- #
   # Gene normalization
   vsd <- my_vst(
@@ -283,7 +253,7 @@ for (k in 1:length(folds$splits)) {
   )
   vsd_train <- vsd$vsd_train
   vsd_test <- vsd$vsd_test
-  
+
   cv_genes <- cv.glmnet(
     vsd_train, y_train,
     family       = "binomial",
@@ -299,22 +269,22 @@ for (k in 1:length(folds$splits)) {
     s    = "lambda.1se",
     type = "response"
   )
-  
+
   # --- LASSO on all proteins --- #
   x_prot_train <- log10(biomarkers[train_folds$subject_id,protein_cols])
   x_prot_test <- log10(biomarkers[test_fold$subject_id,protein_cols])
-  
+
   # Impute missing data: replace with the median values
   train_medians <- apply(x_prot_train, 2, median, na.rm = TRUE)
   for (j in protein_cols) {
     x_prot_train[is.na(x_prot_train[, j]), j] <- train_medians[j]
     x_prot_test[is.na(x_prot_test[, j]), j]   <- train_medians[j]
   }
-  
+
   # Need to convert the data to matrix for cv.glmnet
   x_prot_train <- as.matrix(x_prot_train)
   x_prot_test <- as.matrix(x_prot_test)
-  
+
   cv_proteins <- cv.glmnet(
     x_prot_train, y_train,
     family       = "binomial",
@@ -330,11 +300,11 @@ for (k in 1:length(folds$splits)) {
     s    = "lambda.1se",
     type = "response"
   )
-  
+
   # --- Logistic regression on mNGS features --- #
   x_mngs_train <- mngs[train_folds$subject_id, mngs_cols]
   x_mngs_test <- mngs[test_fold$subject_id, mngs_cols]
-  
+
   lr_mngs <- glm(
     y_train ~ dominance_index + microbe_mass,
     data   = x_mngs_train,
@@ -345,13 +315,13 @@ for (k in 1:length(folds$splits)) {
     newdata = x_mngs_test,
     type    = "response"
   )
-  
+
   # --- LASSO on genes + proteins + mNGS feature --- #
   x_multi_train <- cbind(
     vsd_train, x_prot_train, as.matrix(x_mngs_train))
   x_multi_test <- cbind(
     vsd_test, x_prot_test, as.matrix(x_mngs_test))
-  
+
   # Prepare penalty weights
   n_g <- ncol(vsd_train)
   n_p <- ncol(x_prot_train)
@@ -361,7 +331,7 @@ for (k in 1:length(folds$splits)) {
     rep(sqrt(n_p), n_p),
     rep(sqrt(n_m), n_m)
   )
-  
+
   cv_multi <- cv.glmnet(
     x_multi_train, y_train,
     family         = "binomial",
@@ -378,7 +348,7 @@ for (k in 1:length(folds$splits)) {
     s    = "lambda.1se",
     type = "response"
   )
-  
+
   # --- Logistic regression on OLAH --- #
   lr_olah <- glm(
     y_train ~ x,
@@ -390,7 +360,7 @@ for (k in 1:length(folds$splits)) {
     newdata = data.frame(x = vsd_test[,olah_id]),
     type    = "response"
   )
-  
+
   # --- Logistic regression on OLAH + dominance index --- #
   lr_olah_di <- glm(
     y_train ~ x + di,
@@ -402,7 +372,7 @@ for (k in 1:length(folds$splits)) {
     newdata = data.frame(x = vsd_test[,olah_id], di = x_mngs_test[,"dominance_index"]),
     type    = "response"
   )
-  
+
   # --- Logistic regression on Trem1 --- #
   lr_trem1 <- glm(
     y_train ~ x,
@@ -414,7 +384,7 @@ for (k in 1:length(folds$splits)) {
     newdata = data.frame(x = x_prot_test[,"trem1"]),
     type    = "response"
   )
-  
+
   # --- Logistic regression on Trem1 + dominance index --- #
   lr_trem1_di <- glm(
     y_train ~ x + di,
@@ -426,7 +396,7 @@ for (k in 1:length(folds$splits)) {
     newdata = data.frame(x = x_prot_test[,"trem1"], di = x_mngs_test[,"dominance_index"]),
     type    = "response"
   )
-  
+
   # --- Store out-of-fold probabilities --- #
   oof_prob[[k]] <- data.frame(
     subject_id       = test_fold$subject_id,
@@ -451,424 +421,314 @@ oof_prob <- bind_rows(oof_prob) %>%
 rownames(oof_prob) <- NULL  # clean up row names
 ```
 
-Export per-patient out-of-fold predicted mortality probabilities (batch 1 / derivation cohort)
+Export per-patient out-of-fold predicted mortality probabilities (derivation cohort, batch 1)
 
 ```{r}
 write.csv(
   oof_prob,
-  file.path(results_path, "batch1_mortality_predicted_probabilities.csv"),
+  file.path(results_dir, "derivation_mortality_predicted_probabilities.csv"),
   row.names = FALSE
 )
 ```
 
-### 95% CI for the AUC
+### ROC curves and AUC with 95% CI
 
-Calculate the ROC curve from oof probabilities
-
-```{r}
-roc_qsofa <- pROC::roc(
-  data      = oof_prob,
-  response  = y_true,
-  predictor = prob_qsofa,
-  levels    = c("0","1"),
-  direction = "<",
-  plot      = TRUE,
-  print.auc = TRUE
-)
-roc_genes <- pROC::roc(
-  data      = oof_prob,
-  response  = y_true,
-  predictor = prob_genes,
-  levels    = c("0","1"),
-  direction = "<",
-  plot      = TRUE,
-  print.auc = TRUE
-)
-roc_proteins <- pROC::roc(
-  data      = oof_prob,
-  response  = y_true,
-  predictor = prob_proteins,
-  levels    = c("0","1"),
-  direction = "<",
-  plot      = TRUE,
-  print.auc = TRUE
-)
-roc_mngs <- pROC::roc(
-  data      = oof_prob,
-  response  = y_true,
-  predictor = prob_mngs,
-  levels    = c("0","1"),
-  direction = "<",
-  plot      = TRUE,
-  print.auc = TRUE
-)
-roc_multiomics <- pROC::roc(
-  data      = oof_prob,
-  response  = y_true,
-  predictor = prob_multiomics,
-  levels    = c("0","1"),
-  direction = "<",
-  plot      = TRUE,
-  print.auc = TRUE
-)
-roc_olah <- pROC::roc(
-  data      = oof_prob,
-  response  = y_true,
-  predictor = prob_olah,
-  levels    = c("0","1"),
-  direction = "<",
-  plot      = TRUE,
-  print.auc = TRUE
-)
-roc_olah_di <- pROC::roc(
-  data      = oof_prob,
-  response  = y_true,
-  predictor = prob_olah_di,
-  levels    = c("0","1"),
-  direction = "<",
-  plot      = TRUE,
-  print.auc = TRUE
-)
-roc_trem1 <- pROC::roc(
-  data      = oof_prob,
-  response  = y_true,
-  predictor = prob_trem1,
-  levels    = c("0","1"),
-  direction = "<",
-  plot      = TRUE,
-  print.auc = TRUE
-)
-roc_trem1_di <- pROC::roc(
-  data      = oof_prob,
-  response  = y_true,
-  predictor = prob_trem1_di,
-  levels    = c("0","1"),
-  direction = "<",
-  plot      = TRUE,
-  print.auc = TRUE
-)
-```
-
-95% CI with bootstrap
-
-```{r}
-set.seed(1)
-print(pROC::ci.auc(
-  roc_qsofa,
-  method="bootstrap",
-  boot.n=2000
-))
-print(pROC::ci.auc(
-  roc_genes,
-  method="bootstrap",
-  boot.n=2000
-))
-print(pROC::ci.auc(
-  roc_proteins,
-  method="bootstrap",
-  boot.n=2000
-))
-print(pROC::ci.auc(
-  roc_mngs,
-  method="bootstrap",
-  boot.n=2000
-))
-print(pROC::ci.auc(
-  roc_multiomics,
-  method="bootstrap",
-  boot.n=2000
-))
-print(pROC::ci.auc(
-  roc_olah,
-  method="bootstrap",
-  boot.n=2000
-))
-print(pROC::ci.auc(
-  roc_olah_di,
-  method="bootstrap",
-  boot.n=2000
-))
-print(pROC::ci.auc(
-  roc_trem1,
-  method="bootstrap",
-  boot.n=2000
-))
-print(pROC::ci.auc(
-  roc_trem1_di,
-  method="bootstrap",
-  boot.n=2000
-))
-```
-
-Prepare data for plotting
+ROC curve of every model from the out-of-fold probabilities (cases: died = "1"; a higher probability means a higher risk of death).
 
 ```{r}
 prob_cols <- c(
-  "prob_qsofa", "prob_genes", "prob_proteins", "prob_mngs",
-  "prob_multiomics", "prob_olah", "prob_trem1", "prob_olah_di", "prob_trem1_di")
-auc_df <- list()
-
-for (i in prob_cols) {
-  ci <- pROC::ci.auc(
-    response = oof_prob$y_true,
-    predictor = oof_prob[[i]],
-    levels = c("0","1"), direction = "<",
-    method = "bootstrap", boot.n = 2000)
-  
-  auc_df[[i]] <- tibble(
-    model     = i,
-    ci_low  = ci[1],
-    ci_median = ci[2],
-    ci_high  = ci[3]
-  )
-}
-auc_df <- bind_rows(auc_df)
-
-print(auc_df)
-```
-
-Plot error bars
-
-```{r}
-p1 <- ggplot(
-  data=auc_df,
-  aes(x=ci_median, y=factor(model, levels=model)) ) +
-  # geom_vline(xintercept = 0.5, color = "black", linetype = "dashed") +
-  geom_errorbar(
-    aes(xmin = ci_low, xmax = ci_high),
-    orientation="y",
-    color="black", width = 0.3) +
-  geom_point(color="black", size = 1.5) +
-  labs(x="AUC value",
-       y="Model",
-       title="Mortality classifier") +
-  scale_x_continuous(
-    limits=c(0.5,1), expand=c(0,0)) +
-  scale_y_discrete(limits = rev) +
-  theme_bw() + my_theme  +
-  theme(panel.border = element_rect(linewidth = 1))
-print(p1)
-```
-
-### ROC curves
-
-Prepare k-fold CV ROC curves for 6 classifiers: transcriptomics, OLAH, proteins,
-TREM1, OLAH + dominance index, TREM1 + dominance index
-
-Calculate 95% CI for the ROC curve of the transcriptomics classifier.
-
-```{r}
-set.seed(1)
-my_classifiers <- list(
-  "transcriptomics" = roc_genes,
-  "olah"            = roc_olah,
-  "proteins"        = roc_proteins,
-  "trem1"           = roc_trem1,
-  "olah_di"         = roc_olah_di,
-  "trem1_di"        = roc_trem1_di
-)
-ci_dfs <- list()
-
-# Calculate the 95% CI of the ROC curves
-for (i in names(my_classifiers)) {
-  # Bootstrap CI for the AUC value
-  ci_auc <- pROC::ci.auc(
-    my_classifiers[[i]],
-    levels = c("0","1"),
-    direction = "<",
-    method = "bootstrap",
-    boot.n = 2000)
-  print(i)
-  print(ci_auc[1:3])
-  
-  # Bootstrap CI of sensitivity at specific specificities (95% CI of the curve)
-  ci_curve <- pROC::ci.se(
-    my_classifiers[[i]],
-    levels = c("0","1"),
-    direction = "<",
-    specificities = seq(0, 1, by=0.05),
-    boot.n = 2000)
-  
-  # Prepare data for plotting
-  ci_dfs[[i]] <- data.frame(
-    classifier  = i,
-    specificity = as.numeric(rownames(ci_curve)),
-    se_low      = ci_curve[, 1],
-    se_median   = ci_curve[, 2],
-    se_high     = ci_curve[, 3]) %>%
-    mutate(  # force the sensitivity to 0 at specificity = 1
-      se_low    = ifelse(specificity == 1, 0, se_low),
-      se_median = ifelse(specificity == 1, 0, se_median),
-      se_high   = ifelse(specificity == 1, 0, se_high)
-    )
-}
-
-ci_df <- bind_rows(ci_dfs)
-rownames(ci_df) <- NULL
-```
-
-Plot transcriptomics and OLAH classifiers
-
-```{r}
-p2 <- ggplot(
-  data = ci_df %>%
-    filter(classifier %in% c("transcriptomics", "olah")) %>%
-    mutate(classifier = factor(classifier, levels=c("transcriptomics","olah"))),
-  aes(x = 1 - specificity)) +
-  # geom_ribbon(
-  #   aes(ymin = se_low, ymax = se_high, fill = classifier),
-  #   alpha = 0.5) +
-  geom_line(
-    aes(y = se_median, color = classifier),
-    linewidth = 1.2) +
-  geom_abline(slope = 1, intercept = 0, linetype = "dashed", color = "black") +
-  labs(
-    x = "False positive rate\n(1 \u2212 specificity)",
-    y = "True positive rate\n(Sensitivity)",
-    title = "Derivation cohort") +
-  scale_color_manual(values = c("#F47942FF", "#BFBB60FF")) +
-  coord_equal() +
-  theme_bw() + my_theme +
-  theme(panel.border = element_rect(linewidth = 1))
-
-print(p2)
-```
-
-Plot proteins and TREM1 classifiers
-
-```{r}
-p3 <- ggplot(
-  data = ci_df %>%
-    filter(classifier %in% c("proteins", "trem1")),
-  aes(x = 1 - specificity)) +
-  # geom_ribbon(
-  #   aes(ymin = se_low, ymax = se_high, fill = classifier),
-  #   alpha = 0.5) +
-  geom_line(
-    aes(y = se_median, color = classifier),
-    linewidth = 1.2) +
-  geom_abline(slope = 1, intercept = 0, linetype = "dashed", color = "black") +
-  labs(
-    x = "False positive rate\n(1 \u2212 specificity)",
-    y = "True positive rate\n(Sensitivity)",
-    title = "Derivation cohort") +
-  scale_color_manual(values = c("#F47942FF", "#BFBB60FF")) +
-  coord_equal() +
-  theme_bw() + my_theme +
-  theme(panel.border = element_rect(linewidth = 1))
-
-print(p3)
-```
-
-Plot OLAH + dominance index, TREM1 + dominance index
-
-```{r}
-p4 <- ggplot(
-  data = ci_df %>%
-    filter(classifier %in% c("olah_di", "trem1_di")),
-  aes(x = 1 - specificity)) +
-  # geom_ribbon(
-  #   aes(ymin = se_low, ymax = se_high, fill = classifier),
-  #   alpha = 0.5) +
-  geom_line(
-    aes(y = se_median, color = classifier),
-    linewidth = 1.2) +
-  geom_abline(slope = 1, intercept = 0, linetype = "dashed", color = "black") +
-  labs(
-    x = "False positive rate\n(1 \u2212 specificity)",
-    y = "True positive rate\n(Sensitivity)",
-    title = "Derivation cohort") +
-  scale_color_manual(values = c("#F47942FF", "#BFBB60FF")) +
-  coord_equal() +
-  theme_bw() + my_theme +
-  theme(panel.border = element_rect(linewidth = 1))
-
-print(p4)
-```
-
-### 95% CI for each model's AUC (batch 1 / derivation cohort)
-
-`pROC::roc.test()`/DeLong's test (below) tells you whether two AUCs differ, but the
-95% confidence interval on each AUC individually is a separate bootstrap calculation
-(`pROC::ci.auc()`) that was previously only ever printed to the console during a knit,
-never saved. This chunk computes it for all 9 models and exports it, so the AUC point
-estimate + CI + (from the DeLong section below) pairwise p-values are all available
-together in exported files rather than living only in a knitted notebook.
-
-```{r}
-roc_list <- list(
-  qsofa      = roc_qsofa,
-  genes      = roc_genes,
-  proteins   = roc_proteins,
-  mngs       = roc_mngs,
-  multiomics = roc_multiomics,
-  olah       = roc_olah,
-  olah_di    = roc_olah_di,
-  trem1      = roc_trem1,
-  trem1_di   = roc_trem1_di
+  qsofa      = "prob_qsofa",
+  genes      = "prob_genes",
+  proteins   = "prob_proteins",
+  mngs       = "prob_mngs",
+  multiomics = "prob_multiomics",
+  olah       = "prob_olah",
+  trem1      = "prob_trem1",
+  olah_di    = "prob_olah_di",
+  trem1_di   = "prob_trem1_di"
 )
 
-set.seed(1)
-auc_ci_results <- purrr::imap_dfr(roc_list, function(roc_obj, model_name) {
-  ci <- pROC::ci.auc(
-    roc_obj,
-    method = "bootstrap",
-    boot.n = 2000
+roc_all <- lapply(prob_cols, function(col) {
+  pROC::roc(
+    response  = oof_prob$y_true,
+    predictor = oof_prob[[col]],
+    levels    = c("0", "1"),
+    direction = "<",
+    quiet     = TRUE
   )
+})
+
+# Named ROC objects used by the DeLong tests below
+roc_qsofa      <- roc_all$qsofa
+roc_genes      <- roc_all$genes
+roc_proteins   <- roc_all$proteins
+roc_mngs       <- roc_all$mngs
+roc_multiomics <- roc_all$multiomics
+roc_olah       <- roc_all$olah
+roc_trem1      <- roc_all$trem1
+roc_olah_di    <- roc_all$olah_di
+roc_trem1_di   <- roc_all$trem1_di
+```
+
+AUC and its 95% CI, computed once per model and used for Fig 4A, the AUC shown in the legends of Fig 4B-D and the exported table. The AUC is the observed AUC of the out-of-fold probabilities; the CI is the percentile CI of a stratified bootstrap (2000 resamples, seed 1 for every model).
+
+```{r}
+auc_tab <- bind_rows(lapply(names(roc_all), function(m) {
+  set.seed(1)
+  ci <- pROC::ci.auc(roc_all[[m]], method = "bootstrap", boot.n = 2000)
   data.frame(
-    model    = model_name,
-    auc      = as.numeric(ci[2]),
+    model    = m,
+    auc      = as.numeric(pROC::auc(roc_all[[m]])),
     ci_lower = as.numeric(ci[1]),
     ci_upper = as.numeric(ci[3])
   )
-})
-print(auc_ci_results)
+}))
+print(auc_tab)
 
 write.csv(
-  auc_ci_results,
-  file.path(results_path, "batch1_mortality_auc_confidence_intervals.csv"),
+  auc_tab,
+  file.path(results_dir, "derivation_mortality_auc_confidence_intervals.csv"),
   row.names = FALSE
 )
+
+# "0.83 (0.76-0.89)" strings for the legends
+auc_txt <- setNames(
+  sprintf("%.2f (%.2f–%.2f)", auc_tab$auc, auc_tab$ci_lower, auc_tab$ci_upper),
+  auc_tab$model)
 ```
 
-### DeLong's test for AUC comparisons (batch 1 / derivation cohort)
+### Figure 4
 
-Targeted pairwise comparisons -- pick whichever model pairs are the ones you
-actually want to report (e.g. does a biomarker beat the clinical baseline,
-does adding dominance index improve a single-marker model). `pROC::roc.test()`
-defaults to DeLong's method for two paired ROC curves built from the same
-response, but we state `method = "delong"` explicitly for clarity.
+Fig 4A: AUC with 95% CI of every model. Fig 4B-D: ROC curves of the transcriptomic and OLAH classifiers (B), the protein and sTREM1 classifiers (C), and OLAH or sTREM1 plus the dominance index (D).
+
+```{r, fig.width=12, fig.height=6.75}
+# Model names (plotmath) and colours
+axis_lab <- c(
+  qsofa      = '"qSOFA"',
+  genes      = '"Transcriptomic"',
+  proteins   = '"Proteomic"',
+  mngs       = '"Microbial mNGS"',
+  multiomics = '"Multiomic"',
+  olah       = 'italic("OLAH")~"gene"',
+  trem1      = '"sTREM1 protein"',
+  olah_di    = 'italic("OLAH")~"gene + DI"',
+  trem1_di   = '"sTREM1 protein + DI"'
+)
+leg_lab <- axis_lab
+leg_lab["proteins"] <- '"Biomarkers"'
+
+# Model colours: Multiomic green, the "+ DI" models slightly grayer than OLAH / sTREM1 alone
+model_cols <- c(
+  qsofa = "#000000", genes = "#F04F4F", proteins = "#FF793B", mngs = "#C8D936",
+  multiomics = "#30F030", olah = "#64C3EA", trem1 = "#BCA3F4",
+  olah_di = "#7ABBD6", trem1_di = "#AEA0CE"
+)
+
+# --- Fig 4A: AUC with 95% CI --- #
+auc_plot <- auc_tab %>%
+  mutate(model = factor(model, levels = rev(names(prob_cols))))   # qSOFA at the top
+
+p1 <- ggplot(auc_plot, aes(x = auc, y = model, fill = model)) +
+  geom_errorbar(
+    aes(xmin = ci_lower, xmax = ci_upper),
+    orientation = "y", color = "black", width = 0.3) +
+  geom_point(shape = 21, colour = "black", stroke = 0.5, size = 1.8) +   # coloured circle with a black outline
+  scale_fill_manual(values = model_cols, guide = "none") +
+  scale_x_continuous(limits = c(0.5, 1), expand = c(0, 0), breaks = seq(0.5, 1, 0.1), labels = function(x) sprintf("%.1f", x)) +
+  scale_y_discrete(labels = parse(text = rev(axis_lab))) +
+  labs(x = "AUC value", y = NULL, title = "Prognostic classifiers") +
+  coord_cartesian(clip = "off") +
+  theme_bw() + my_theme +
+  theme(panel.border = element_rect(linewidth = BORDER_LINEWIDTH / 2, colour = "black"), aspect.ratio = 1)
+
+# --- Fig 4B-D: ROC curves (observed ROC of the out-of-fold probabilities) --- #
+# Observed ROC curve read at 21 fixed specificities (0, 0.05, ..., 1), joined by straight lines
+roc_points <- bind_rows(lapply(names(roc_all), function(m) {
+  cc <- pROC::coords(
+    roc_all[[m]], x = seq(0, 1, by = 0.05), input = "specificity",
+    ret = c("specificity", "sensitivity"), transpose = FALSE)
+  data.frame(
+    classifier  = m,
+    specificity = cc$specificity,
+    sensitivity = ifelse(cc$specificity == 1, 0, cc$sensitivity)  # curve ends at (0, 0)
+  )
+})) %>%
+  mutate(fpr = 1 - specificity)
+
+# Legend drawn by hand: line key, then the classifier name and "AUC = ... (95% CI)" left-aligned on two tight lines
+roc_legend <- function(models, text_size = FIG_TEXT_PT) {
+  key_cm <- 0.9
+  line_h <- text_size / 72 * 2.54 * 1.15
+  row_h  <- 2 * line_h
+  gap    <- 0.4
+  n <- length(models)
+  total_h <- n * row_h + (n - 1) * gap
+  gp <- grid::gpar(fontsize = text_size, fontfamily = "Arial")
+  grobs <- list()
+  for (i in seq_len(n)) {
+    m <- models[i]
+    y_top <- total_h - (i - 1) * (row_h + gap)
+    grobs[[length(grobs) + 1]] <- grid::segmentsGrob(
+      x0 = grid::unit(0, "cm"), x1 = grid::unit(key_cm, "cm"),
+      y0 = grid::unit(y_top - row_h / 2, "cm"), y1 = grid::unit(y_top - row_h / 2, "cm"),
+      gp = grid::gpar(col = model_cols[[m]], lwd = 1.2 * ggplot2::.pt, lineend = "butt"))
+    grobs[[length(grobs) + 1]] <- grid::textGrob(
+      parse(text = leg_lab[[m]]), x = grid::unit(key_cm + 0.2, "cm"),
+      y = grid::unit(y_top - line_h / 2, "cm"), hjust = 0, gp = gp)
+    grobs[[length(grobs) + 1]] <- grid::textGrob(
+      sprintf("AUC = %s", auc_txt[[m]]), x = grid::unit(key_cm + 0.2, "cm"),
+      y = grid::unit(y_top - 1.5 * line_h, "cm"), hjust = 0, gp = gp)
+  }
+  grid::gTree(children = do.call(grid::gList, grobs),
+              vp = grid::viewport(width = grid::unit(key_cm + 0.2 + 5.4, "cm"), height = grid::unit(total_h, "cm")))
+}
+
+roc_plot <- function(models, title) {
+  ggplot(
+    roc_points %>%
+      filter(classifier %in% models) %>%
+      mutate(classifier = factor(classifier, levels = models)) %>%
+      arrange(classifier, fpr, sensitivity),
+    aes(x = fpr, y = sensitivity, color = classifier)) +
+    geom_path(linewidth = 1.2) +
+    # diagonal drawn as a segment from corner to corner of the box (default 5% axis expansion: -0.05 .. 1.05), because clip = "off" would let an infinite abline stick out of the box
+    annotate("segment", x = -0.05, y = -0.05, xend = 1.05, yend = 1.05, linetype = "dashed", colour = "black", linewidth = 0.5) +
+    scale_color_manual(values = model_cols[models], guide = "none") +
+    labs(
+      x = "False positive rate\n(1 \u2212 specificity)",
+      y = "True positive rate\n(Sensitivity)",
+      title = title) +
+    scale_x_continuous(breaks = seq(0, 1, 0.25), labels = function(x) sprintf("%.2f", x)) +
+    coord_equal(xlim = c(-0.05, 1.05), ylim = c(-0.05, 1.05), expand = FALSE, clip = "off") +   # the same box as the default 5% expansion of 0-1, fixed so the diagonal segment cannot change it; clip off so the box border is drawn whole in every panel
+    theme_bw() + my_theme +
+    theme(panel.border = element_rect(linewidth = BORDER_LINEWIDTH / 2, colour = "black"), legend.position = "none")
+}
+
+roc_panel <- function(models, title) {
+  p <- roc_plot(models, title)
+  # plot + legend as ONE element, so it gets a single panel letter and is not merged into the figure layout
+  patchwork::wrap_elements(full = (p + patchwork::wrap_elements(full = roc_legend(models))) +
+                             plot_layout(widths = c(1, 1.1)))
+}
+
+p2 <- roc_panel(c("genes", "olah"),       expression("Transcriptomic vs" ~ italic("OLAH")))
+p3 <- roc_panel(c("proteins", "trem1"),   "Proteomic vs sTREM1")
+p4 <- roc_panel(c("olah_di", "trem1_di"), "Host biomarker + microbe")
+
+# 12 pt text throughout, the same as the other figures
+fig4_theme <- theme(
+  axis.text    = element_text(size = FIG_TEXT_PT),
+  axis.title   = element_text(size = FIG_TEXT_PT),
+  plot.title   = element_text(size = FIG_TEXT_PT),
+  legend.text  = element_text(size = FIG_TEXT_PT)
+)
+p1_plain <- p1 + fig4_theme   # Panel A as a plain ggplot, used for the complete figure below
+# Panel A keeps its square plot box inside its own cell (used for the single-panel exports)
+p1 <- patchwork::wrap_elements(full = p1_plain)
+# (B-D already carry the 12 pt theme from roc_panel())
+save_plot_object(list(A = p1, B = p2, C = p3, D = p4), "fig4_panels")
+
+# ---- Complete Fig 4, placed on an exact grid (inches) ----
+# All four plot boxes are the same size, C's box sits directly under A's box, B's under D's, and the
+# panel letters are drawn once, the same way for every panel (bold Arial, FIG_TAG_PT).
+leg_gap <- 0.12   # gap between a plot box and its legend (in)
+# legend width = line key + the widest legend text ("AUC = 0.83 (0.76-0.89)") at the figure text size, measured, so it is never cut off
+leg_models_all <- c("genes", "olah", "proteins", "trem1", "olah_di", "trem1_di")
+leg_txt_w <- max(vapply(sprintf("AUC = %s", unlist(auc_txt[leg_models_all])), function(t)
+  grid::convertWidth(grid::grobWidth(grid::textGrob(t, gp = grid::gpar(fontsize = FIG_TEXT_PT, fontfamily = "Arial"))), "in", valueOnly = TRUE),
+  numeric(1)))
+leg_w <- (0.9 + 0.2) / 2.54 + 1.06 * leg_txt_w + 0.1   # key 0.9 cm + 0.2 cm gap, text (+6% safety), small margin
+gt_fixed <- function(p, box_w_in = box_in, box_h_in = box_in) {
+  # no plot-background rectangle: it draws a faint outline around each panel (visible when pasted into Word)
+  p  <- p + theme(plot.background = element_rect(fill = NA, colour = NA))
+  g  <- ggplot2::ggplotGrob(p)
+  pr <- g$layout[g$layout$name == "panel", ][1, ]
+  g$widths[pr$l]  <- grid::unit(box_w_in, "in")
+  g$heights[pr$t] <- grid::unit(box_h_in, "in")
+  g$respect <- FALSE
+  win <- function(u) sum(grid::convertWidth(u, "in", valueOnly = TRUE))
+  hin <- function(u) sum(grid::convertHeight(u, "in", valueOnly = TRUE))
+  list(g = g, left = win(g$widths[seq_len(pr$l - 1)]), top = hin(g$heights[seq_len(pr$t - 1)]),
+       w = win(g$widths), h = hin(g$heights))
+}
+place_plot <- function(gi, x_box, y_box_top) {      # inches from the left / top of the figure
+  grid::grobTree(gi$g, vp = grid::viewport(
+    x = grid::unit(x_box - gi$left, "in"), y = grid::unit(fig4_H - (y_box_top - gi$top), "in"),
+    width = grid::unit(gi$w, "in"), height = grid::unit(gi$h, "in"), just = c("left", "top")))
+}
+place_legend <- function(models, x_left, y_center) {
+  grid::grobTree(roc_legend(models), vp = grid::viewport(
+    x = grid::unit(x_left, "in"), y = grid::unit(fig4_H - y_center, "in"),
+    width = grid::unit(6.5, "cm"), just = c("left", "centre")))
+}
+place_tag <- function(letter, x, y_top) {
+  grid::textGrob(letter, x = grid::unit(x, "in"), y = grid::unit(fig4_H - y_top, "in"), hjust = 0, vjust = 1,
+                 gp = grid::gpar(fontsize = FIG_TAG_PT, fontface = "bold", fontfamily = "Arial"))
+}
+
+FIG4_CANVAS_W <- 12   # canvas width (in): the same 12 in as Figs 1-3, so the 12 pt text looks identical in every main figure.
+                      # The four plot boxes (box_in) are shrunk/grown so the content is exactly this wide (3 passes: the width changes by 2 x box_in).
+# Layout: 2 x 2. A (top left) with C under it; B (top right) with D under it. Legends of B, C, D sit to the RIGHT of their ROC boxes.
+box_in <- 2.4   # start value: the four plot boxes are box_in x box_in inches; the loop below adjusts it so the canvas (fig4_W x fig4_H, computed from the content) is exactly FIG4_CANVAS_W wide, with no spare white space
+for (.pass in 1:3) {
+  gA <- gt_fixed(p1_plain)
+  gB <- gt_fixed(roc_plot(c("genes", "olah"),       expression("Transcriptomic vs" ~ italic("OLAH"))))
+  gC <- gt_fixed(roc_plot(c("proteins", "trem1"),   "Proteomic vs sTREM1"))
+  gD <- gt_fixed(roc_plot(c("olah_di", "trem1_di"), "Host biomarker + microbe"))
+  edge     <- 0.05
+  xshift   <- 0.10   # whole figure nudged right by this much (in) so the long y labels of A do not touch the left edge
+  row_gap  <- 0.12   # white space (in) between the x-axis title of row 1 and the plot title of row 2
+  col_gap  <- 0.30   # white space (in) between the legend of A/C and the y-axis title of B/D
+  y1 <- edge + max(gA$top, gB$top)
+  row1_bottom <- y1 + max(gA$h - gA$top, gB$h - gB$top)
+  y2 <- row1_bottom + row_gap + max(gC$top, gD$top)
+  x1 <- gA$left + edge + xshift
+  end1 <- x1 + box_in + leg_gap + leg_w
+  lb <- max(gB$left, gD$left)
+  x3 <- end1 + col_gap + lb
+  fig4_W <- x3 + box_in + leg_gap + leg_w + edge
+  fig4_H <- y2 + max(gC$h - gC$top, gD$h - gD$top) + edge
+  if (.pass < 3) box_in <- box_in - (fig4_W - FIG4_CANVAS_W) / 2
+}
+message("Fig 4: boxes ", round(box_in, 2), " in; canvas ", round(fig4_W, 2), " x ", round(fig4_H, 2), " in")
+
+fig4 <- grid::gTree(
+  children = grid::gList(
+    place_plot(gA, x1, y1), place_plot(gB, x3, y1),
+    place_plot(gC, x1, y2), place_plot(gD, x3, y2),
+    place_legend(c("genes", "olah"),       x3 + box_in + leg_gap, y1 + box_in / 2),
+    place_legend(c("proteins", "trem1"),   x1 + box_in + leg_gap, y2 + box_in / 2),
+    place_legend(c("olah_di", "trem1_di"), x3 + box_in + leg_gap, y2 + box_in / 2),
+    place_tag("a", edge + xshift, edge), place_tag("b", end1 + col_gap, edge),
+    place_tag("c", edge + xshift, y2 - max(gC$top, gD$top)), place_tag("d", end1 + col_gap, y2 - max(gC$top, gD$top))),
+  vp = grid::viewport(width = grid::unit(fig4_W, "in"), height = grid::unit(fig4_H, "in")))
+save_plot_object(fig4, "fig4_complete")  # used by assemble_figures.Rmd
+save_plot_object(list(W = fig4_W, H = fig4_H), "fig4_dims")   # canvas size in inches, read by assemble_figures.Rmd
+grid::grid.newpage(); grid::grid.draw(fig4)
+```
+
+### DeLong's test for AUC comparisons (derivation cohort, batch 1)
+
+Targeted pairwise comparisons: OLAH vs sTREM1, whether adding the dominance index improves OLAH or sTREM1 alone, and the multiomic classifier vs the clinical qSOFA baseline. `pROC::roc.test()` compares two paired ROC curves built from the same response; DeLong's method is stated explicitly.
 
 ```{r}
-# Example: is OLAH alone significantly better than TREM1 alone?
+# Is OLAH alone better than sTREM1 alone?
 pROC::roc.test(roc_olah, roc_trem1, method = "delong")
 
-# Example: does adding dominance index improve OLAH?
+# Does adding the dominance index improve OLAH?
 pROC::roc.test(roc_olah, roc_olah_di, method = "delong")
 
-# Example: does adding dominance index improve TREM1?
+# Does adding the dominance index improve sTREM1?
 pROC::roc.test(roc_trem1, roc_trem1_di, method = "delong")
 
-# Example: multi-omics vs. the clinical qSOFA baseline
+# Multiomic vs the clinical qSOFA baseline
 pROC::roc.test(roc_multiomics, roc_qsofa, method = "delong")
 ```
 
-Full pairwise table -- every model against every other model, in one shot.
-Useful as a supplementary table rather than for picking out one comparison
-at a time.
+Full pairwise table: every model against every other model.
 
 ```{r}
-roc_list <- list(
-  qsofa      = roc_qsofa,
-  genes      = roc_genes,
-  proteins   = roc_proteins,
-  mngs       = roc_mngs,
-  multiomics = roc_multiomics,
-  olah       = roc_olah,
-  olah_di    = roc_olah_di,
-  trem1      = roc_trem1,
-  trem1_di   = roc_trem1_di
-)
+roc_list <- roc_all[c("qsofa", "genes", "proteins", "mngs", "multiomics", "olah", "olah_di", "trem1", "trem1_di")]  # same order as the table
 
 pairs <- combn(names(roc_list), 2, simplify = FALSE)
 delong_results <- purrr::map_dfr(pairs, function(p) {
@@ -886,7 +746,7 @@ print(delong_results)
 
 write.csv(
   delong_results,
-  file.path(results_path, "batch1_mortality_delong_pairwise_auc_comparisons.csv"),
+  file.path(results_dir, "derivation_mortality_delong_pairwise_auc_comparisons.csv"),
   row.names = FALSE
 )
 ```
@@ -894,37 +754,68 @@ write.csv(
 ### Export plots
 
 ```{r}
-print(p1 + p2 + p3 + p4 + plot_layout(nrow=2))
+# ---- Figure 4: Mortality classifier ROC curves and AUCs, derivation cohort (nested 5-fold CV, n = 308) ----
+# The whole figure (panels A-D) ...
 ggsave(
   file.path(figures_dir, "mortality_roc_derivation.svg"),
-  plot = p1 + p2 + p3 + p4 + plot_layout(nrow=2),
-  height=7.7, width=10.2, units="in"
+  plot = fig4, height = fig4_H, width = fig4_W, units = "in"
 )
-save_source_data(p1 + p2 + p3 + p4 + plot_layout(nrow=2), "mortality_roc_derivation")
+ggsave(
+  file.path(figures_dir, "mortality_roc_derivation.png"),
+  plot = fig4, height = fig4_H, width = fig4_W, units = "in", dpi = 600
+)
+
+# ... and each panel on its own: mortality_roc_derivation_A ... mortality_roc_derivation_D
+fig4_panels <- list(A = p1, B = p2, C = p3, D = p4)
+for (k in names(fig4_panels)) {
+  w <- if (k == "A") 5.5 else 7
+  ggsave(
+    file.path(figures_dir, sprintf("mortality_roc_derivation_%s.svg", k)),
+    plot = wrap_plots(fig4_panels[[k]]), units = "in", width = w, height = 4.4
+  )
+  ggsave(
+    file.path(figures_dir, sprintf("mortality_roc_derivation_%s.png", k)),
+    plot = wrap_plots(fig4_panels[[k]]), units = "in", width = w, height = 4.4, dpi = 600
+  )
+}
+
+# Source data: AUC table (4A) and the ROC points (4B-D)
+src_dir <- file.path(results_dir, "source_data")
+dir.create(src_dir, recursive = TRUE, showWarnings = FALSE)
+write.csv(auc_tab, file.path(src_dir, "mortality_roc_derivation_panelA.csv"), row.names = FALSE)
+roc_src <- roc_points %>% dplyr::select(classifier, specificity, sensitivity)
+write.csv(roc_src %>% filter(classifier %in% c("genes", "olah")),
+          file.path(src_dir, "mortality_roc_derivation_panelB.csv"), row.names = FALSE)
+write.csv(roc_src %>% filter(classifier %in% c("proteins", "trem1")),
+          file.path(src_dir, "mortality_roc_derivation_panelC.csv"), row.names = FALSE)
+write.csv(roc_src %>% filter(classifier %in% c("olah_di", "trem1_di")),
+          file.path(src_dir, "mortality_roc_derivation_panelD.csv"), row.names = FALSE)
 ```
 
 ## Validation data
 
 ### OLAH gene
 
-Import batch 2 data
+Import the validation cohort (batch 2) data
 
 ```{r}
 counts_batch2 <- read.csv(
-  file.path(project_path, "out", "20250924_processed_counts_batch2.csv"),
+  file.path(validation_dir,  "processed_counts_validation.csv"),
   header=TRUE, row.names=1,
   check.names = FALSE
 )
-metadata_batch2 <- read.csv(
-  file.path(project_path, "out", "20250924_processed_metadata_batch2.csv"),
-  header=TRUE, row.names=1,
-  check.names = FALSE
-)
+metadata_batch2 <- get_clinical(counts_sample_ids(file.path(validation_dir, "processed_counts_validation.csv")))   # clinical data from input/metadata.csv
+rownames(metadata_batch2) <- metadata_batch2$record_id   # record_id is the row name
+metadata_batch2$record_id <- NULL
 metadata_batch2 <- metadata_batch2 %>%
-  mutate(across(c(subject_id, case_control, death), as.character)) %>%
+  mutate(across(c(subject_id, case_control, death), as.character))
+note_controls_not_used(metadata_batch2, "metadata.csv (validation samples)")
+metadata_batch2 <- metadata_batch2 %>%
   filter(case_control == "1")
+stopifnot(nrow(metadata_batch2) == 411)   # the 411 validation cases
 
 stopifnot(all(metadata_batch2$subject_id %in% colnames(counts_batch2)))
+assert_not_derivation(metadata_batch2$subject_id)   # validation (batch 2) must not contain any derivation subject
 ```
 
 Count number of patients
@@ -935,11 +826,9 @@ metadata_batch2 %>%
   print()
 ```
 
-Train on batch 1 (derivation cohort), test on batch 2 (validation cohort)
+Train on the derivation cohort (batch 1), test on the validation cohort (batch 2)
 
 ```{r}
-olah_id <- "ENSG00000152463"
-
 # Gene normalization
 vsd <- my_vst(
   counts[,metadata$subject_id],
@@ -951,41 +840,46 @@ vsd_test <- vsd$vsd_test
 
 # Train a logistic regression
 y_train <- factor(metadata$death, levels=c("0","1"))
-lr_olah <- glm(
+lr_olah_val <- glm(
   y_train ~ x,
   data   = data.frame(x = vsd_train[,olah_id]),
   family = "binomial"
 )
 # Predicted probability on batch 2
-prob_olah <- predict(
-  lr_olah,
+prob_olah_val <- predict(
+  lr_olah_val,
   newdata = data.frame(x = vsd_test[,olah_id]),
   type    = "response"
 )
 ```
 
-Calculate 95% CI for the ROC curve for batch 2 (validation).
+Calculate the 95% CI for the ROC curve in the validation cohort (batch 2).
 
 ```{r}
 set.seed(1)
 
 # Batch 2 predictions
-roc_olah <- pROC::roc(
+roc_olah_val <- pROC::roc(
   response = metadata_batch2$death,
-  predictor = prob_olah,
+  predictor = prob_olah_val,
   levels = c("0","1"), direction = "<")
 
 # Bootstrap CI for the AUC value
 ci_auc <- pROC::ci.auc(
-  roc_olah,
+  roc_olah_val,
   levels = c("0","1"), direction = "<",
   method = "bootstrap",
   boot.n = 2000)
-print(ci_auc[1:3])
+# AUC (observed) and its 95% CI for the legend text and the exported table
+auc_olah_txt <- sprintf("AUC = %.2f (%.2f\u2013%.2f)", as.numeric(pROC::auc(roc_olah_val)), ci_auc[1], ci_auc[3])
+print(auc_olah_txt)
+val_auc <- data.frame(
+  model = "olah", n = length(roc_olah_val$response),
+  auc = as.numeric(pROC::auc(roc_olah_val)), ci_lower = as.numeric(ci_auc[1]), ci_upper = as.numeric(ci_auc[3]))
 
 # Bootstrap CI of sensitivity at specific specificities (95% CI of the curve)
 ci_curve <- pROC::ci.se(
-  roc_olah,
+  roc_olah_val,
   levels = c("0","1"), direction = "<",
   specificities = seq(0, 1, by=0.05),
   boot.n = 2000)
@@ -1003,76 +897,82 @@ ci_df_batch2 <- data.frame(
   )
 ```
 
-Plot the ROC of batch 2
+Plot the ROC curve of the validation cohort (batch 2)
 
 ```{r}
-p4 <- ggplot(ci_df_batch2, aes(x = 1 - specificity)) +
+p_val_olah <- ggplot(ci_df_batch2, aes(x = 1 - specificity)) +
   geom_ribbon(aes(ymin = se_low, ymax = se_high), alpha = 0.5, fill = "#BFBB60FF") +
   geom_line(aes(y = se_median), color = "#BFBB60FF", linewidth = 0.8) +
   geom_abline(slope = 1, intercept = 0, linetype = "dashed", color = "black") +
   labs(
     x = "False positive rate\n(1 \u2212 specificity)",
-    y = "True positive rate\n(Sensitivity)",
-    title = "OLAH gene - Validation cohort") +
+    y = "True positive rate\n(Sensitivity)") +
+  labs(title = expression(atop(italic("OLAH") ~ "gene classifier", "Validation cohort"))) +
+  annotate("text", x = Inf, y = -Inf, hjust = 1.05, vjust = -0.6, size = FIG_TEXT_PT/ggplot2::.pt, family = "Arial", label = auc_olah_txt) +
+  scale_x_continuous(breaks = seq(0, 1, 0.25), labels = function(x) sprintf("%.2f", x)) +
+  scale_y_continuous(breaks = seq(0, 1, 0.25), labels = function(x) sprintf("%.2f", x)) +
   coord_equal() +
   theme_bw() + my_theme +
-  theme(panel.border = element_rect(linewidth = 1))
-print(p4)
+  theme(panel.border = element_rect(linewidth = BORDER_LINEWIDTH, colour = "black"))
+print(p_val_olah)
 ```
 
 ### TREM1 protein
 
-Train on batch 1 (derivation cohort), test on batch 2 (validation cohort)
+Train on the derivation cohort (batch 1), test on the validation cohort (batch 2)
 
 ```{r}
 # Train a logistic regression
 y_train <- factor(metadata$death, levels=c("0","1"))
-lr_trem1 <- glm(
+lr_trem1_val <- glm(
   y_train ~ x,
   data      = data.frame(x = biomarkers[metadata$subject_id, "trem1"]),
   family    = "binomial",
   na.action = na.exclude
 )
-# Predicted probability on batch 2
-prob_trem1 <- predict(
-  lr_trem1,
-  newdata   = data.frame(x = biomarkers[metadata_batch2$subject_id, "trem1"]),
+# Predicted probability on batch 2 (sTREM1 of the validation patients: input/plasma_sTREM1_validation.csv)
+trem1_validation <- read.csv(file.path(data_dir, "plasma_sTREM1_validation.csv"), colClasses = c(subject_id = "character"))
+trem1_validation <- setNames(trem1_validation$trem1, trem1_validation$subject_id)
+prob_trem1_val <- predict(
+  lr_trem1_val,
+  newdata   = data.frame(x = unname(trem1_validation[metadata_batch2$subject_id])),
   type      = "response"
 )
 
-# I need to combine the predicted probability and the true outcome into a data frame
+# Combine the predicted probability and the true outcome into a data frame,
 # then exclude NA values
 trem1_batch2 <- data.frame(
   y_true     = metadata_batch2$death,
-  prob_trem1 = prob_trem1) %>%
+  prob_trem1 = prob_trem1_val) %>%
   filter(!is.na(prob_trem1))
+stopifnot(nrow(trem1_batch2) == 409)   # the 409 validation cases with an sTREM1 measurement (Fig 5B)
 ```
 
-Export per-patient predicted mortality probabilities (batch 2 / validation cohort). prob_olah
-and prob_trem1 are both aligned row-for-row with metadata_batch2$subject_id (same predict()
+Export per-patient predicted mortality probabilities (validation cohort, batch 2). prob_olah_val
+and prob_trem1_val are both aligned row-for-row with metadata_batch2$subject_id (same predict()
 order as used above for the ROC curves), so we can attach subject_id directly here.
 
 ```{r}
 batch2_prob <- data.frame(
   subject_id = metadata_batch2$subject_id,
   y_true     = metadata_batch2$death,
-  prob_olah  = prob_olah,
-  prob_trem1 = prob_trem1
+  prob_olah  = prob_olah_val,
+  prob_trem1 = prob_trem1_val
 )
 write.csv(
   batch2_prob,
-  file.path(results_path, "batch2_mortality_predicted_probabilities.csv"),
+  file.path(results_dir, "validation_mortality_predicted_probabilities.csv"),
   row.names = FALSE
 )
 ```
 
-Calculate 95% CI for the ROC curve for batch 2 (validation).
+Calculate the 95% CI for the ROC curve in the validation cohort (batch 2).
 
 ```{r}
 set.seed(1)
 
 # Batch 2 predictions
-roc_trem1 <- pROC::roc(
+roc_trem1_val <- pROC::roc(
   data      = trem1_batch2,
   response  = "y_true",
   predictor = "prob_trem1",
@@ -1080,15 +980,20 @@ roc_trem1 <- pROC::roc(
 
 # Bootstrap CI for the AUC value
 ci_auc <- pROC::ci.auc(
-  roc_trem1,
+  roc_trem1_val,
   levels = c("0","1"), direction = "<",
   method = "bootstrap",
   boot.n = 2000)
-print(ci_auc[1:3])
+# AUC (observed) and its 95% CI for the legend text and the exported table
+auc_trem1_txt <- sprintf("AUC = %.2f (%.2f\u2013%.2f)", as.numeric(pROC::auc(roc_trem1_val)), ci_auc[1], ci_auc[3])
+print(auc_trem1_txt)
+val_auc <- bind_rows(val_auc, data.frame(
+  model = "trem1", n = length(roc_trem1_val$response),
+  auc = as.numeric(pROC::auc(roc_trem1_val)), ci_lower = as.numeric(ci_auc[1]), ci_upper = as.numeric(ci_auc[3])))
 
 # Bootstrap CI of sensitivity at specific specificities (95% CI of the curve)
 ci_curve <- pROC::ci.se(
-  roc_trem1,
+  roc_trem1_val,
   levels = c("0","1"), direction = "<",
   specificities = seq(0, 1, by=0.05),
   boot.n = 2000)
@@ -1106,34 +1011,51 @@ ci_df_batch2 <- data.frame(
   )
 ```
 
-Plot the ROC of batch 2
+Plot the ROC curve of the validation cohort (batch 2)
 
 ```{r}
-p5 <- ggplot(ci_df_batch2, aes(x = 1 - specificity)) +
+p_val_trem1 <- ggplot(ci_df_batch2, aes(x = 1 - specificity)) +
   geom_ribbon(aes(ymin = se_low, ymax = se_high), alpha = 0.5, fill = "#BFBB60FF") +
   geom_line(aes(y = se_median), color = "#BFBB60FF", linewidth = 0.8) +
   geom_abline(slope = 1, intercept = 0, linetype = "dashed", color = "black") +
   labs(
     x = "False positive rate\n(1 \u2212 specificity)",
-    y = "True positive rate\n(Sensitivity)",
-    title = "TREM1 protein - Validation cohort") +
+    y = "True positive rate\n(Sensitivity)") +
+  labs(title = expression(atop("sTREM1 protein classifier", "Validation cohort"))) +   # same atop() title as Fig 5A, so both have the same white space
+  annotate("text", x = Inf, y = -Inf, hjust = 1.05, vjust = -0.6, size = FIG_TEXT_PT/ggplot2::.pt, family = "Arial", label = auc_trem1_txt) +
+  scale_x_continuous(breaks = seq(0, 1, 0.25), labels = function(x) sprintf("%.2f", x)) +
+  scale_y_continuous(breaks = seq(0, 1, 0.25), labels = function(x) sprintf("%.2f", x)) +
   coord_equal() +
   theme_bw() + my_theme +
-  theme(panel.border = element_rect(linewidth = 1))
-print(p5)
+  theme(panel.border = element_rect(linewidth = BORDER_LINEWIDTH, colour = "black"))
+print(p_val_trem1)
 ```
 
-Export plot
+Export plots
+
+Fig 5A and 5B are separate panels of the manuscript figure, so each ROC curve is saved on its own (svg and png). There is no combined file.
 
 ```{r}
-print(p4 + p5)
-ggsave(
-  file.path(figures_dir, "OLAH_TREM1_validation.svg"),
-  plot = p4 + p5 + plot_layout(nrow=1),
-  units = "in", height = 3.3, width = 7
-)
-save_source_data(p4 + p5 + plot_layout(nrow=1), "OLAH_TREM1_validation")
+# ---- Fig 5A: OLAH gene classifier, validation cohort (n = 411) ----
+# ---- Fig 5B: sTREM1 protein classifier, validation cohort (n = 409 with an sTREM1 measurement) ----
+val_panels <- list(A = p_val_olah, B = p_val_trem1)
+save_plot_object(p_val_olah, "fig5A"); save_plot_object(p_val_trem1, "fig5B")
+for (k in names(val_panels)) {
+  ggsave(
+    file.path(figures_dir, sprintf("mortality_roc_validation_%s.svg", k)),
+    plot = val_panels[[k]], units = "in", width = 4.2, height = 4.4
+  )
+  ggsave(
+    file.path(figures_dir, sprintf("mortality_roc_validation_%s.png", k)),
+    plot = val_panels[[k]], units = "in", width = 4.2, height = 4.4, dpi = 600
+  )
+}
+
+# Source data: ROC curve with its 95% CI band (21 specificities) for each panel, and the AUC table
+src_dir <- file.path(results_dir, "source_data")
+dir.create(src_dir, recursive = TRUE, showWarnings = FALSE)
+write.csv(p_val_olah$data, file.path(src_dir, "mortality_roc_validation_panelA.csv"), row.names = FALSE)
+write.csv(p_val_trem1$data, file.path(src_dir, "mortality_roc_validation_panelB.csv"), row.names = FALSE)
+write.csv(val_auc, file.path(results_dir, "validation_mortality_auc_confidence_intervals.csv"), row.names = FALSE)
+print(val_auc)
 ```
-
-
-
