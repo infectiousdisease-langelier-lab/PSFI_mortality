@@ -2,7 +2,7 @@
 
 This repository contains the code for the manuscript on host (whole-blood RNA-seq, plasma protein) and microbial (plasma cell-free DNA mNGS, whole-blood RNA mNGS) features associated with in-hospital mortality in Tanzanian patients with sepsis (the PSFI cohort). The link to the manuscript will be added once it is published.
 
-The input files used by the scripts are included in `input/`, except the EARLI input files and the raw CZID taxon reports (see "Data availability").
+The input files used by the scripts are included in `input/`, except the EARLI input files, the raw CZID taxon reports and the CIBERSORTx single-cell reference (see "Data availability").
 
 ## Repository layout
 
@@ -56,13 +56,11 @@ The scripts are in `code/`. `cohort_setup.R` is sourced by every script and does
   * Viruses (calls, cases only): `p_adj < 0.05`, `nt_rpm > 0.1`, `nr_rpm > 0`, for viruses on the CZID list or in Anelloviridae.
   * Virome mass: the same cutoffs and the same viruses as the virus calls.
   * Diversity, dominance and PCoA use all bacteria with `p_adj < 0.05`.
-* The tables were made from the CZID taxon reports which are not included in this repository.
-* `plasma_sample_derivation.csv` (see above): the plasma DNA-seq samples with their total ERCC reads and water-control flag. Subject IDs and the clinical variables (case/control, death, age, sex, malnutrition) are added from `metadata.csv`, whose `plasma_dnaseq_filename` column links each sample name (minus its trailing CZID job number) to its subject.
 * Blood culture results are in `metadata.csv` (column `blood_culture_organisms`), used for the mNGS-or-culture bacterial pathogen definition.
 * `PSFI_plasmaDNA_bacteria_RBM_include_list.xlsx`, `plasma_DNAseq_mNGS_prefiltering_list.csv`: taxon include / exclude lists for the rules-based model and pre-filtering. These lists were applied when the NBM tables were made from the CZID taxon reports, and the script reads them again.
 * `CZID_virus_list.csv`: CZID viral pathogens used to call reportable viruses.
 * For the whole-blood RNA-seq part: `whole_blood_sample_derivation.csv` (the derivation cohort whole-blood RNA-seq samples with their total ERCC reads; its column `taxon_report_available` marks the samples that have a taxon report), plus `metadata.csv`.
-* The second and third parts read the background-corrected tables above and the tables written by the parts before them (the pathogen tables and the RNA sample metadata), which the script writes to `output/results/` as it runs.
+* Later sections of the script read the background-corrected tables above and the tables the script wrote earlier (the pathogen tables and the RNA sample metadata), which it writes to `output/results/` as it runs.
 
 **`host_microbe_analysis.Rmd`** (step 5) tests gene expression and ssGSEA pathway scores against dominance and pathogen mass, with slope and adjusted p-values on each plot, and draws Fig 3A-H as one figure (`output/figures/host_microbe_fig3.svg` / `.png`) and as eight single-panel files (`output/figures/host_microbe_fig3A` to `host_microbe_fig3H`, svg and png). Only the 8 models shown in Fig 3 are fitted; adjusted p-values are Benjamini-Hochberg corrected within each group of plotted tests (the two OLAH tests of 3A-B and the four pathway-by-gene tests of 3E-H; 3C and 3D are single tests). The results are written to `output/results/hostmicrobe_lm_pvalues_*.csv`. It uses the plasma dominance and pathogen mass table from step 4 (run step 4 first) and the derivation cohort counts and metadata files.
 
@@ -74,9 +72,9 @@ The scripts are in `code/`. `cohort_setup.R` is sourced by every script and does
 
 **`public_data.Rmd`** (step 7) runs GSEA (Reactome) on the published differential expression results of the independent US pediatric septic shock cohort (Banerjee et al. 2021, GEO GSE66099) and makes the pathway bar plot compared with our cohort (external cohort comparison cited in the text). Input: `GSE66099/Data Sheet 1.xlsx`, supplementary table of Banerjee et al. 2021 (Front Immunol), sheet "Table 4".
 
-**`EARLI_data.Rmd`** (step 8) runs host differential expression (limma-voom, adjusted for age and sex) and Reactome GSEA for mortality in the EARLI adult sepsis cohort, and makes the matching pathway bar plot (Fig 5D). Inputs: `EARLI_host_counts/EARLI_2019.csv`, `EARLI_host_counts/EARLI_2025.csv` (counts) and `EARLI_host_counts/earli_rnaseqmetadata.csv` (metadata). These EARLI files are **not distributed** with this repository. If they are absent, the step prints a message and skips; if the script is run chunk by chunk, it stops with the error "EARLI input files not released with this repository"; the EARLI-derived results (Fig 5D, Supp. Data 10) are already in `output/results/` so step 9 still runs. To re-run the step, place the three files in `input/EARLI_host_counts/`.
+**`EARLI_data.Rmd`** (step 8) runs host differential expression (limma-voom, adjusted for age and sex) and Reactome GSEA for mortality in the EARLI adult sepsis cohort, and makes the matching pathway bar plot (Fig 5D). Inputs: `EARLI_host_counts/EARLI_2019.csv`, `EARLI_host_counts/EARLI_2025.csv` (counts) and `EARLI_host_counts/earli_rnaseqmetadata.csv` (metadata). These EARLI files are **not distributed** with this repository. If they are absent, the step prints a message and skips; if the script is run chunk by chunk, it stops with the error "EARLI input files not released with this repository"; without them panel d of Fig 5 is not made, and step 9 skips Fig 5 with a message and assembles the other figures. To run the step, place the three files in `input/EARLI_host_counts/`.
 
-**`assemble_figures.Rmd`** (step 9, run last) puts the panels saved by steps 1-8 (R objects in `output/results/plot_objects/`) together into the complete multi-panel figures with panel letters. The eight complete figures (Fig 1-5 and Supp Fig 2-4) are written to `output/figures/complete_figures/` (`Fig1_complete` to `SuppFig4_complete`); the eight PDFs are the submitted figures.
+**`assemble_figures.Rmd`** (step 9, run last) puts the panels saved by steps 1-8 (R objects in `output/results/plot_objects/`) together into the complete multi-panel figures with panel letters. The eight complete figures (Fig 1-5 and Supp Fig 2-4) are written to `output/figures/complete_figures/` (`Fig1_complete` to `SuppFig4_complete`); the eight PDFs are the submitted figures. If the EARLI plot object `fig5D.rds` is missing (step 8 needs the EARLI input files, which are not released), Fig 5 is skipped with a message and the other figures are assembled.
 
 **Helper scripts.** `cohort_setup.R` defines the cohort lists and the output folders and is sourced by every script. `gsea_plot_helpers.R` holds the polished GSEA bar plot function used by steps 1, 7 and 8. `idseqr.R` reads CZID reports and does the background correction. `fix_svg_styles.R` is sourced by `cohort_setup.R`; its function `inline_svg_styles()` writes the line and fill defaults into each shape of the saved SVG figures, so axes and lines stay visible after the file is ungrouped in Illustrator or Inkscape.
 

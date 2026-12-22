@@ -122,7 +122,17 @@ save_complete(fig4, "Fig4_complete", width = dims4$W, height = dims4$H)
 
 Left column A and B, right column C and D, so the letters follow the manuscript.
 
+Panel d (EARLI) comes from step 8, which needs the EARLI input files. These are not released with the repository,
+so if `fig5D.rds` is missing Fig 5 is skipped with a message and the other figures are still assembled.
+
 ```{r}
+fig5_ok <- file.exists(file.path(obj_dir, "fig5D.rds"))
+if (!fig5_ok) message("Fig 5 was NOT assembled: ", file.path(obj_dir, "fig5D.rds"), " (panel d, EARLI GSEA) is missing.\n",
+  "Panel d is made by step 8 (EARLI_data.Rmd), which needs the EARLI input files; these are not released with this repository.\n",
+  "All other figures are assembled.")
+```
+
+```{r, eval=fig5_ok}
 # Fig 5 layout. Left column: ROC plots (a, b); right column: GSEA plots (c, d). Each row is FIG5_ROW_H in high, and the GSEA plot of
 # each row is FIG5_GSEA_H_IN high (with its title), so c and d have the same plot box.
 FIG5_GSEA_H_IN <- 4.50      # GSEA plot height (with title)
